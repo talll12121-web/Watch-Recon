@@ -1,109 +1,191 @@
 # WatchExchange Tracker — Project Handoff (for Claude Code)
 
-> Context file summarizing a build done in a separate Claude chat. Hand this to
-> Claude Code in the terminal to continue. You can rename it to `CLAUDE.md` to
-> have Claude Code auto-load it as project memory.
+> Context file for continuing this project. Rename to `CLAUDE.md` (already done)
+> to have Claude Code auto-load it as project memory.
+>
+> **This file was out of sync with the real project for months** — the repo's git
+> history (11 commits of real feature work: price charts, deal detection, PWA
+> login) was never reflected here, and a parallel chat later took the app much
+> further (Reddit RSS shutdown workaround, price-history/deal scoring backfill,
+> quoted-phrase search) without those changes ever reaching this repo. Both are
+> now merged in. Keep this file updated as things change — it drifted before.
 
 ## TL;DR
-A small Flask web app that tracks r/WatchExchange via Reddit's **public RSS**
-(no Reddit API / credentials), matches watches I'm hunting and users I follow,
-and sends **Discord** notifications (which reach my iPhone through the Discord
-app). It has an interactive UI to add/remove watches live. **Built and tested;
-not deployed yet.** The remaining job is: run locally to verify, then deploy to
-a 24/7 host (Railway or Render).
+A Flask web app that tracks r/WatchExchange, matches watches you're hunting and
+users you follow, flags listings priced well under the going rate for that
+model, and sends **Discord** notifications (reach your iPhone via the Discord
+app). Interactive, installable-as-PWA UI to add/remove watches live, with
+per-model price-history charts. **Built, tested, and already deployed** — it
+runs 24/7 as a systemd service on your OVH VPS (London, Ubuntu), alongside your
+trading tools, without touching them.
 
 ## Goal
 - Monitor r/WatchExchange for specific watch models/refs (e.g. `submariner 16610`).
 - Also alert on every post by specific followed users.
-- Notify via Discord → lands on my iPhone.
-- Web UI to add/remove watches and users live (no restart, no editing files).
+- Flag listings that are a real deal vs. recent asking prices for that model.
+- Notify via Discord → lands on your iPhone.
+- Web UI (installable to the home screen as a PWA) to manage watches/users live.
 
-## Key decision: NO Reddit API
-Reddit's API app creation (`reddit.com/prefs/apps`) is now gated behind a new
-(June 2026) "Responsible Builder" registration at
-`developers.reddit.com/app-registration`, and the create-app step kept silently
-failing. We **pivoted to Reddit's public RSS feeds**, which need zero credentials:
-- Subreddit: `https://www.reddit.com/r/{sub}/new/.rss`
-- User: `https://www.reddit.com/user/{name}/submitted/.rss`
-
-If RSS ever returns HTTP 429 (rate limit), the code backs off and retries. An
-authenticated PRAW "API edition" exists as a fallback only if credentials are
-ever obtained — not needed for now.
+## Key decision: how it reads Reddit (this has changed twice)
+1. **Reddit API** — never used. `reddit.com/prefs/apps` app creation is gated
+   behind a "Responsible Builder" registration step that kept silently failing.
+2. **Public RSS** (`/r/{sub}/new/.rss`, `/user/{name}/submitted/.rss`) — the
+   original approach, no credentials needed. Worked for a while, but Reddit's
+   datacenter-IP blocking and rate limits made it unreliable from a VPS.
+3. **Logged-in old.reddit scraping (current)** — **Reddit shut down all public
+   RSS feeds on 2026-11-13**, forcing this move. The app now fetches
+   `old.reddit.com` listing pages through **Playwright**, using your own
+   `reddit_session` cookie value (read from a local file, `REDDIT_COOKIE_FILE`,
+   default `.reddit_cookie` — never committed, never put in `.env`). It tries a
+   lightweight HTTP client first and falls back to a real headless Chromium page
+   only if that gets blocked/redirected to a login wall. The parsed HTML is
+   mapped into an object that quacks like a `feedparser` RSS entry
+   (`OldRedditEntry`), so everything downstream (matching, Discord, DB, price
+   history) is unchanged from the RSS-era code.
+   - The cookie **will expire periodically** — when every fetch starts failing
+     with a login wall, the app posts a one-time-per-12h Discord warning telling
+     you to log into Reddit again and replace the cookie file on the VPS.
+   - A 403 from a *followed user's* page (`critical=False`) is treated as that
+     account being suspended/deleted, not a cookie problem — it's skipped
+     silently and never fires the cookie alert.
+   - An authenticated PRAW "API edition" was considered as a fallback but isn't
+     needed — the cookie approach works.
 
 ## Architecture
-- **app.py** — Flask app. A background daemon thread polls the RSS feeds every
-  `POLL_INTERVAL_SECONDS`, matches against the DB watch/user lists, sends the
-  Discord webhook, and records each alert. Serves the UI and a JSON API.
+- **app.py** — Flask app. A background daemon thread polls r/WatchExchange and
+  followed-user pages every `POLL_INTERVAL_SECONDS` (followed-user pages are a
+  slower backstop, scanned every `USER_FEED_EVERY_CYCLES`th cycle — their posts
+  usually show up in `/new` first), matches against the DB watch/user lists,
+  scores deals against price history, sends the Discord webhook, and records
+  each alert.
 - **SQLite** (`tracker.db`) — tables: `watches`, `users`, `seen` (dedup),
-  `alerts` (last ~200, shown in UI).
-- **templates/index.html** — interactive UI (vanilla JS, same-origin fetch).
-- Only secret in the whole system = `DISCORD_WEBHOOK_URL`.
+  `alerts` (last ~200, shown in UI), plus a price-comps table for per-model
+  asking-price history.
+- **Price history / deal detection** — sell-tagged (`WTS`/`WTT`) listings save
+  their asking price (precise title price preferred, flair range as fallback/
+  validation) tagged to any configured price-check model. `backfill_comps()`
+  pulls a year of history per model from **Arctic Shift**
+  (`arctic-shift.photon-reddit.com`), a free Reddit archive, since Pullpush
+  (the original idea) blocks automated requests. Deal score = how far a new
+  listing's price is below the trailing-90-day median for that exact model
+  (never from broad brand-wide watch terms); a listing `DEAL_THRESHOLD_PCT`
+  (default 12%) under median gets a 🔥 deal alert and a price-history chart
+  (`/api/price-history`) is available per watch.
+- **Watch query syntax** (`parse_watch_query`) — space-separated words are
+  separate terms (all must appear); `"quoted phrases"` match as one exact
+  phrase; a leading `-` excludes a word or `-"quoted phrase"`; a token like
+  `<9k` or `<$3,000` sets a per-watch price cap (listings priced over the cap
+  are dropped even if the terms match). Example:
+  `"jump hour" -quartz <3k` → phrase "jump hour", excludes "quartz", caps at $3,000.
+- **Auth** — session-cookie login (`templates/login.html`, any username +
+  `APP_PASSWORD`) rather than HTTP Basic Auth, specifically so an iOS
+  home-screen PWA install stays logged in. Session key is `SECRET_KEY` if set,
+  else derived from `APP_PASSWORD` (restarts invalidate sessions if the
+  password later changes and no `SECRET_KEY` was set).
+- **PWA** — `templates/manifest.webmanifest` + `templates/icon-{180,192,512}.png`
+  (generated by `make_icons.py`, mirrors the inline SVG watch-dial logo in
+  `index.html`) so "Add to Home Screen" on iOS behaves like a real app icon.
+- **templates/index.html** — interactive UI (vanilla JS, same-origin fetch):
+  watch/user management, recent alerts, per-model price charts.
+- Only *static* secret in the system = `DISCORD_WEBHOOK_URL`. The Reddit cookie
+  is a live session token (not a static secret) and lives in its own file, not
+  in `.env`.
 
 ## Files
 | file | purpose |
 |------|---------|
-| `app.py` | backend, RSS poller, matching, Discord, JSON API |
-| `templates/index.html` | interactive control-panel UI |
-| `requirements.txt` | flask, gunicorn, requests, feedparser, python-dotenv |
-| `Procfile` | `web: gunicorn -w 1 --threads 8 -b 0.0.0.0:$PORT app:app` |
-| `Dockerfile` | container build (single worker) |
+| `app.py` | backend: old.reddit poller (Playwright), matching, deal scoring, Discord, JSON API |
+| `templates/index.html` | interactive control-panel UI + price charts |
+| `templates/login.html` | session-cookie login page |
+| `templates/manifest.webmanifest`, `templates/icon-{180,192,512}.png` | PWA home-screen install |
+| `make_icons.py` | one-off: regenerate the PWA icons from the inline SVG logo (needs Pillow) |
+| `gunicorn.conf.py` | binds `$PORT` in Python (a literal `$PORT` in a shell-expanded start command crashed Railway); `workers=1` |
+| `watch-tracker.service` | the actual systemd unit running in production on the VPS |
+| `requirements.txt` | flask, gunicorn, requests, feedparser, python-dotenv, playwright |
+| `Procfile`, `Dockerfile` | **legacy** — kept working for an optional Railway/Render/container deploy, but production runs via `watch-tracker.service` on a VPS, not these |
+| `test_deals.py`, `test_quotes.py`, `test_tags.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching |
 | `.env.example` | env var template |
 | `README.md` | setup + deploy guide |
 
 ## Matching rules
-- A watch = list of `terms` (ALL must appear in title+body) + optional `exclude`
-  terms (skip if any appear). UI input `submariner 16610` → terms; `submariner -date`
-  → term `submariner`, exclude `date`.
-- Watch matches only count for posts tagged `WTS`/`WTT` in the title
-  (`WATCH_REQUIRE_TAGS`). Followed-user alerts fire on ANY of their posts in the sub.
-- Dedup by RSS entry id. First run "primes" the `seen` table silently to avoid a
-  notification storm; set `NOTIFY_ON_FIRST_RUN=true` once to test on existing posts.
+- A watch = terms + optional excludes + optional price cap, parsed by
+  `parse_watch_query` (see syntax above). Watch matches only count for posts
+  tagged `WTS`/`WTT` in the title (`WATCH_REQUIRE_TAGS`). Followed-user alerts
+  fire on ANY of their posts in the sub, any tag.
+- Dedup by Reddit post id (`seen` table). First run primes `seen` silently to
+  avoid a notification storm; set `NOTIFY_ON_FIRST_RUN=true` once to test against
+  existing posts.
+- Deal detection runs independently of watch terms, against configured
+  price-check models only.
 
 ## Environment variables
 | var | required | default | notes |
 |-----|----------|---------|-------|
-| `DISCORD_WEBHOOK_URL` | yes | — | **secret — never commit**; user will provide |
-| `APP_PASSWORD` | strongly recommended | empty | enables Basic Auth on the UI (any username) |
+| `DISCORD_WEBHOOK_URL` | yes | — | **secret — never commit** |
+| `APP_PASSWORD` | strongly recommended | empty | any username + this password logs into the UI |
+| `SECRET_KEY` | no | derived from `APP_PASSWORD` | set for session stability independent of password changes |
+| `REDDIT_COOKIE_FILE` | yes (for live fetches) | `./.reddit_cookie` next to `app.py` | your Reddit `reddit_session` cookie value; **never commit**; expires periodically |
+| `BROWSER_USER_AGENT` | no | a recent desktop Chrome UA | sent with the cookie |
+| `COOKIE_SECURE` | no | `true` | set `false` only for local HTTP testing |
 | `SUBREDDIT` | no | `Watchexchange` | |
-| `POLL_INTERVAL_SECONDS` | no | `180` | |
+| `POLL_INTERVAL_SECONDS` | no | `120` | |
 | `WATCH_REQUIRE_TAGS` | no | `WTS,WTT` | |
 | `MAX_POST_AGE_MINUTES` | no | `720` | ignore older posts |
-| `USER_AGENT` | no | descriptive default | reduces 429s |
+| `SCAN_FOLLOWED_USER_FEEDS` | no | `true` | per-user pages as a backstop behind `/new` |
+| `USER_FEED_EVERY_CYCLES` | no | `5` | how often the (slower, more-throttled) per-user backstop runs |
+| `NOTIFY_ON_FIRST_RUN` | no | `false` | |
+| `USER_AGENT` | no | descriptive default | |
 | `DB_PATH` | no | `./tracker.db` | **point at a persistent volume in the cloud** |
+| `DEAL_THRESHOLD_PCT` | no | `12` | % under median to flag as a deal |
+| `ARCTIC_SHIFT_API` | no | `arctic-shift.photon-reddit.com/...` | free Reddit archive used for price backfill |
+| `COMP_BACKFILL_DAYS` / `COMP_LOOKBACK_DAYS` / `COMP_MIN_SAMPLES` | no | `365` / `90` / `5` | history window + minimum sample size for a median |
+| `PORT` | no | `8000` | |
+| `TRACKER_SKIP_POLLER` | no | unset | set `1` to import the app without starting the background poller (used by tests) |
 
 ## Status
-✅ Built. ✅ API + matching + exclusions + dedup + UI verified via Flask test client.
-❌ Not run against live Reddit yet (was tested offline). ❌ Not deployed.
-
-## NEXT ACTIONS (do these)
-1. `cd` into the project. Create venv and `pip install -r requirements.txt`.
-2. `cp .env.example .env`. Ask the user for `DISCORD_WEBHOOK_URL` and have them
-   choose an `APP_PASSWORD`; write them into `.env`. **Do not hardcode the webhook
-   anywhere that gets committed.**
-3. Run locally: `python app.py` → open `http://localhost:8000`. Click
-   **Send test alert**; confirm a message appears in their Discord channel.
-4. Add a watch (`submariner 16610`) and a user via the UI; confirm they persist
-   and the status line shows recent polls. Optionally set `NOTIFY_ON_FIRST_RUN=true`
-   once to confirm a real match fires, then unset it.
-5. Deploy for 24/7:
-   - **Railway**: deploy from repo (auto-detects `Procfile`); set env vars; add a
-     **Volume** at `/data` and set `DB_PATH=/data/tracker.db`.
-   - **Render**: Web Service; start cmd `gunicorn -w 1 --threads 8 app:app`; set env
-     vars; add a **Disk** at `/data` and `DB_PATH=/data/tracker.db`.
-   - Keep **one worker** so only one poller runs.
-6. iPhone: install Discord, enable notifications for the channel. Optionally open
-   the app URL in Safari → Add to Home Screen to manage watches like an app.
-
-## Optional follow-ups (not done yet)
-- Generate `render.yaml` / `railway.json` for one-click config.
-- Add native iOS push via **ntfy** or **Pushover** alongside Discord.
-- Swap to the authenticated PRAW "API edition" if Reddit credentials are obtained.
+✅ Built, tested, **and deployed** — running 24/7 as `watch-tracker.service` on
+the VPS, alerting live to Discord, with real price history backfilled from
+Arctic Shift (e.g. ~$10,500 median for a Submariner 16610, ~$6,050 for a
+Speedmaster Professional, from 90-day samples at last check).
+✅ Logged-in old.reddit fetch, deal scoring, quoted-phrase search, PWA login —
+all live and in day-to-day use.
+❌ Quote support in the *add-watch box itself* — not done; phrases are set by
+asking to have a specific one added, not typed with `"quotes"` from the UI yet
+(parsing already supports it once typed into the DB).
 
 ## Gotchas / constraints
-- Single gunicorn worker only (multiple workers = multiple pollers = duplicate alerts).
-- Free cloud filesystems are ephemeral → without a mounted volume, the watch list
-  resets on redeploy. `seen` resetting is harmless (it re-primes, no spam).
-- The webhook is server-side only and is never sent to the browser.
-- iPhone cannot host the poller (iOS kills background tasks) — it only receives
-  alerts via Discord.
-- `.env` and `*.db` must not be committed (see `.gitignore`).
+- Single gunicorn worker only (`workers=1` in `gunicorn.conf.py`) — multiple
+  workers = multiple pollers = duplicate alerts.
+- The Reddit cookie **will expire**. Watch for the Discord "cookie probably
+  expired" warning (max one per 12h); log into Reddit again and replace the
+  cookie file on the VPS (`/home/ubuntu/watchexchange-tracker/.reddit_cookie`
+  in production).
+- A 403 on a specific followed user is usually that account being suspended,
+  not a cookie problem — don't chase it as one.
+- Dashboard is reached over Tailscale (`trading-ovh:8443` /
+  `https://trading-ovh.taildf4c6d.ts.net:8443/`), not exposed publicly; Discord
+  alerts reach the phone without Tailscale.
+- Deal scoring only ever uses configured price-check models (specific refs like
+  "Submariner 16610"), never broad brand-wide watch terms — those would mix
+  unrelated models' prices into one "median".
+- Arctic Shift is a free community archive, not guaranteed to stay up; once
+  history is saved locally the tracker keeps itself current regardless.
+- Prices are **asking** prices from r/Watchexchange, not sold prices, so the
+  "typical price" runs a bit high; box/papers vs. watch-only isn't distinguished
+  yet (a possible future refinement).
+- Free cloud filesystems are ephemeral → if you ever move off the VPS to
+  Railway/Render without a mounted volume, the watch list resets on redeploy;
+  `seen` resetting is harmless (re-primes, no spam).
+- `.env` and `*.db` must not be committed (see `.gitignore`); neither should the
+  Reddit cookie file.
+- iPhone cannot host the poller (iOS kills background tasks) — it only
+  receives alerts via Discord and manages watches via the installed PWA.
+
+## Optional follow-ups (not done yet)
+- Quote-typing support directly in the add-watch box's UI (parser already
+  supports it; just needs the input box wired up).
+- Distinguish box/papers vs. watch-only in price comps.
+- Native iOS push via ntfy/Pushover alongside Discord (not pursued — Discord
+  already covers it).
+- Swap to authenticated PRAW if Reddit credentials are ever obtained (not
+  needed — the cookie approach works).

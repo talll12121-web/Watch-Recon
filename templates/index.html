@@ -139,10 +139,10 @@
     <p class="eyebrow">Hunting — alerts on a match</p>
     <div id="watch-chips" class="chips"></div>
     <div class="addrow">
-      <input id="watch-input" type="text" placeholder="model or ref — e.g. submariner 16610 <9k" autocomplete="off">
+      <input id="watch-input" type="text" placeholder='model, phrase, or ref — e.g. "jump hour" <3k' autocomplete="off">
       <button class="btn" onclick="addWatch()">Add</button>
     </div>
-    <p class="hint">All words must appear in the post. Exclude with a minus (<span class="mono">submariner -date</span>); set a budget with <span class="mono">&lt;9000</span> or <span class="mono">&lt;9k</span> to only get pinged under that price.</p>
+    <p class="hint">All words must appear in the post. Put quotes around an exact phrase (<span class="mono">"jump hour"</span>). Exclude with a minus (<span class="mono">submariner -date</span> or <span class="mono">-"pvd coated"</span>); set a budget with <span class="mono">&lt;9000</span> or <span class="mono">&lt;9k</span> to only get pinged under that price.</p>
   </section>
 
   <!-- FOLLOWING -->
@@ -196,12 +196,32 @@ async function api(path, opts){ const r=await fetch(path,opts); if(!r.ok){ let e
 
 function parseWatch(raw){
   const terms=[], exclude=[]; let max_price=null;
-  raw.trim().split(/\s+/).forEach(w=>{
+  const s=(raw||"").trim();
+  const isQ=c=>c==='"'||c==='\u201c'||c==='\u201d';
+  let i=0;
+  while(i<s.length){
+    while(i<s.length && /\s/.test(s[i])) i++;
+    if(i>=s.length) break;
+    let negated=false;
+    if(s[i]==='-' && i+1<s.length && (isQ(s[i+1]) || !/\s/.test(s[i+1]))){ negated=true; i++; }
+    if(i<s.length && isQ(s[i])){
+      i++; let buf="";
+      while(i<s.length && !isQ(s[i])) buf+=s[i++];
+      if(i<s.length && isQ(s[i])) i++;
+      const token=buf.trim();
+      if(!token) continue;
+      if(negated) exclude.push(token); else terms.push(token);
+      continue;
+    }
+    const start=i;
+    while(i<s.length && !/\s/.test(s[i])) i++;
+    const w=s.slice(start,i);
+    if(!w) continue;
     const b=w.match(/^<\$?([\d,]+)k?$/i);
-    if(b){ let v=+b[1].replace(/,/g,""); if(/k$/i.test(w)) v*=1000; if(v>0) max_price=v; }
-    else if(w.startsWith("-")&&w.length>1) exclude.push(w.slice(1));
-    else if(w) terms.push(w);
-  });
+    if(!negated && b){ let v=+b[1].replace(/,/g,""); if(/k$/i.test(w)) v*=1000; if(v>0) max_price=v; }
+    else if(negated) exclude.push(w);
+    else terms.push(w);
+  }
   return {terms, exclude, max_price};
 }
 
@@ -215,10 +235,12 @@ async function loadState(){
     $("#webhook-warn").textContent = s.webhook_set ? "" : "⚠ no Discord webhook set on the server";
     // watches
     $("#watch-chips").innerHTML = s.watches.length ? s.watches.map(w=>{
-      const ref = w.terms.slice(1).join(" ");
-      const ex = w.exclude.length ? ` <span style="color:var(--faint)">−${esc(w.exclude.join(" "))}</span>`:"";
+      const fmt = t => /\s/.test(t) ? `"${t}"` : t;
+      const name = fmt(w.terms[0]||w.label);
+      const ref = w.terms.slice(1).map(fmt).join(" ");
+      const ex = w.exclude.length ? ` <span style="color:var(--faint)">−${esc(w.exclude.map(fmt).join(" "))}</span>`:"";
       const cap = w.max_price ? ` <span class="cap-tag" title="only alert under this price">≤$${Math.round(w.max_price).toLocaleString()}</span>`:"";
-      return `<span class="chip"><span class="name">${esc(w.terms[0]||w.label)}</span>${ref?`<span class="ref">${esc(ref)}</span>`:""}${ex}${cap}<button class="chart" title="price history" onclick="openPrices(${w.id})">$</button><button class="x" title="remove" onclick="delWatch(${w.id})">×</button></span>`;
+      return `<span class="chip"><span class="name">${esc(name)}</span>${ref?`<span class="ref">${esc(ref)}</span>`:""}${ex}${cap}<button class="chart" title="price history" onclick="openPrices(${w.id})">$</button><button class="x" title="remove" onclick="delWatch(${w.id})">×</button></span>`;
     }).join("") : `<p class="empty">No watches yet. Add a model or reference below to start hunting.</p>`;
     // users
     $("#user-chips").innerHTML = s.users.length ? s.users.map(u=>
@@ -275,14 +297,7 @@ async function openPrices(id){
 }
 function closePrices(){ $("#price-modal").classList.remove("open"); }
 
-function renderPrices(d){
-  $("#pm-title").textContent=d.label;
-  $("#pm-cap").textContent=d.note||"";
-  const pts=d.points||[];
-  if(!pts.length){
-    $("#pm-body").innerHTML=`<div class="chart-empty">No priced listings found for this model${d.truncated?" — the archive was rate-limited, try again shortly.":"."}</div>`;
-    return;
-  }
+function renderModelChart(d, pts){
   const W=520,H=248,padL=50,padR=14,padT=24,padB=40;
   const plotW=W-padL-padR, plotH=H-padT-padB, n=pts.length;
   let lo=Math.min(...pts.map(p=>p.min)), hi=Math.max(...pts.map(p=>p.max));
@@ -306,11 +321,32 @@ function renderPrices(d){
   });
   const poly=pts.map((p,i)=>`${xFor(i).toFixed(1)},${yFor(p.median).toFixed(1)}`).join(" ");
   const line=n>1?`<polyline points="${poly}" fill="none" stroke="#e3c25a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`:"";
-  const svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="asking-price chart">${grid}${bands}${line}${dots}${vals}${labels}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="asking-price chart">${grid}${bands}${line}${dots}${vals}${labels}</svg>`;
+}
+function renderPrices(d){
+  $("#pm-title").textContent=d.label;
+  $("#pm-cap").textContent=d.note||"";
+  const models=(d.models&&d.models.length>1)?d.models:null;
+  if(models){
+    const bits=models.map(m=>{
+      const med=m.market_median?`90-day median ${fmtUsd(m.market_median)} (n=${m.sample_n})`:`no 90-day median yet (need more samples)`;
+      const chart=(m.points&&m.points.length)?renderModelChart(m,m.points):`<div class="chart-empty">No priced listings for this reference yet.</div>`;
+      return `<div style="margin:0 0 18px"><div class="chart-meta"><span style="color:var(--gilt-soft);font-weight:700">${esc(m.label)}</span><span>${med}</span><span>${m.listings} priced listing${m.listings===1?"":"s"}</span></div>${chart}</div>`;
+    }).join("");
+    const meta=`<div class="chart-meta"><span>since ${esc(d.since||"")}</span><span>${esc(d.source||"")}</span></div>`;
+    $("#pm-body").innerHTML=bits+`<div class="legend"><span><i style="background:#e3c25a"></i>Median asking</span><span><i style="background:#c9a227;opacity:.45"></i>Low–high range</span></div>`+meta;
+    return;
+  }
+  const pts=d.points||[];
+  if(!pts.length){
+    $("#pm-body").innerHTML=`<div class="chart-empty">${d.note&&!d.models?"No price-check model is tied to this watch, so there is no market median.":"No priced listings found for this model."}${d.truncated?" The archive was rate-limited, try again shortly.":""}</div>`;
+    return;
+  }
+  const svg=renderModelChart(d, pts);
   const legend=`<div class="legend"><span><i style="background:#e3c25a"></i>Median asking</span><span><i style="background:#c9a227;opacity:.45"></i>Low–high range</span></div>`;
-  const flags=(d.stale?`<span style="color:var(--gilt-soft)">saved data · updated ${ago(d.generated)}</span>`:"")
-    +(d.truncated&&!d.stale?`<span style="color:var(--red)">partial — archive rate-limited</span>`:"");
-  const meta=`<div class="chart-meta"><span>${d.listings} priced listing${d.listings===1?"":"s"}</span><span>since ${esc(d.since)}</span>${flags}<span>${esc(d.source)}</span></div>`;
+  const med=d.market_median?`<span>90-day median ${fmtUsd(d.market_median)}${d.sample_n?` (n=${d.sample_n})`:""}</span>`:"";
+  const flags=(d.stale?`<span style="color:var(--gilt-soft)">saved data · updated ${ago(d.generated)}</span>`:"");
+  const meta=`<div class="chart-meta"><span>${d.listings} priced listing${d.listings===1?"":"s"}</span>${med}<span>since ${esc(d.since)}</span>${flags}<span>${esc(d.source)}</span></div>`;
   $("#pm-body").innerHTML=svg+legend+meta;
 }
 document.addEventListener("keydown",e=>{ if(e.key==="Escape") closePrices(); });
