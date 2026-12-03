@@ -166,18 +166,25 @@ hint text already describe `"phrase"`/`-exclude`/`<budget>` syntax directly).
 🧪 **Active scanner (new, unverified against real traffic)** — a second
 background job that hunts one or more user-picked watches (brand/model/ref)
 across eBay, Chrono24 and WatchUSeek every `ACTIVE_SCAN_INTERVAL_SECONDS`
-(default 6h), added via its own "Active scanner" panel in the UI. All three
-sources run real anti-bot defenses that were confirmed by hand before this was
-built — eBay's WAF blocks a plain request outright, Chrono24 sits behind a
-Cloudflare Managed Challenge, WatchUSeek runs a proof-of-work + headless-browser
-fingerprint check — and the HTML selectors in `scan_ebay`/`scan_chrono24`/
-`scan_watchuseek` in `app.py` are a best-effort guess, never verified against a
-real unblocked listings page (every direct fetch while building this got
-challenged). Expect to need a correction pass once it runs for real; each
-source alerts to Discord (rate-limited, max 1/12h) after 5 consecutive
-blocked/errored checks so you find out instead of silently getting nothing.
-Use the chip's "run now" (▶) button or `POST /api/scans/<id>/run-now` to test a
-target immediately instead of waiting for the next cycle.
+(default 6h), added via its own "Active scanner" panel in the UI.
+**Important caveat on how this was built:** before writing it, direct test
+requests to all three sites were made from the *Claude Code cloud session*
+that built this, NOT from the VPS — eBay returned a WAF block page, Chrono24 a
+Cloudflare Managed Challenge, WatchUSeek a proof-of-work + headless-browser
+fingerprint check. That cloud session had no access to the VPS to test from
+there instead, so whether the VPS's IP/network gets the same treatment is
+genuinely unknown, not confirmed — these classes of bot defense often (not
+always) trigger on datacenter/VPS traffic broadly, but that's an inference,
+not a measurement from production. Because every direct fetch from that
+session got challenged, the HTML selectors in `scan_ebay`/`scan_chrono24`/
+`scan_watchuseek` in `app.py` are a best-effort guess never checked against a
+real unblocked listings page either way. Treat the whole feature as
+unverified until it's actually run on the VPS. Each source alerts to Discord
+(rate-limited, max 1/12h) after 5 consecutive blocked/errored checks so you
+find out instead of silently getting nothing. Use the chip's "run now" (▶)
+button or `POST /api/scans/<id>/run-now` to test a target immediately instead
+of waiting for the next cycle — that first real run on the VPS is the actual
+test this never got.
 
 ## Gotchas / constraints
 - Single gunicorn worker only (`workers=1` in `gunicorn.conf.py`) — multiple
