@@ -18,7 +18,7 @@
     --bg:#0c0d11; --panel:#15171f; --panel-2:#1b1e28; --line:#272b37;
     --ink:#ece8dd; --muted:#8b8f9d; --faint:#5b606e;
     --gilt:#c9a227; --gilt-soft:#e3c25a; --indigo:#6f8cff; --indigo-soft:#9db0ff;
-    --live:#3ec07a; --red:#e0685f;
+    --live:#3ec07a; --red:#e0685f; --scan:#3fb8c9; --scan-soft:#7cd6e3;
   }
   *{box-sizing:border-box} html,body{margin:0}
   body{
@@ -52,6 +52,9 @@
   .chip .chart:hover{color:var(--gilt)}
   .chip .cap-tag{font-family:"Space Mono",monospace;font-size:11px;color:var(--gilt);
     background:rgba(212,175,55,.12);border:1px solid rgba(212,175,55,.35);border-radius:6px;padding:1px 5px}
+  .chip.scan .ref{color:var(--scan-soft)}
+  .chip .run{cursor:pointer;color:var(--scan-soft);font-size:13px;line-height:1;padding:0 3px;border:0;background:none}
+  .chip .run:hover{color:var(--scan)}
   .empty{color:var(--faint);font-size:12.5px;margin:0 0 12px}
 
   .addrow{display:flex;gap:8px}
@@ -78,9 +81,13 @@
     padding:14px;margin-bottom:11px;border-left:3px solid var(--gilt)}
   .alert.user{border-left-color:var(--indigo)} .alert.both{border-left-color:var(--gilt)}
   .alert.deal{border-left-color:var(--gilt);box-shadow:0 0 0 1px rgba(212,175,55,.35),0 0 22px rgba(212,175,55,.12)}
+  .alert.scan{border-left-color:var(--scan)}
   .reason{display:inline-flex;align-items:center;gap:6px;font-family:"Space Mono",monospace;font-size:10.5px;
     letter-spacing:.06em;text-transform:uppercase;font-weight:700}
   .reason.watch,.reason.both{color:var(--gilt-soft)} .reason.user{color:var(--indigo-soft)} .reason.deal{color:var(--gilt)}
+  .reason.scan{color:var(--scan-soft)}
+  .src-badge{font-family:"Space Mono",monospace;font-size:10px;font-weight:700;letter-spacing:.03em;
+    color:#0a1013;background:var(--scan-soft);border-radius:5px;padding:1px 6px}
   .deal-badge{margin-left:8px;font-family:"Space Mono",monospace;font-size:10.5px;font-weight:700;
     color:#1a1206;background:var(--gilt);border-radius:6px;padding:2px 7px;letter-spacing:.02em}
   .meta .med{font-family:"Space Mono",monospace;color:var(--muted)}
@@ -155,6 +162,17 @@
     </div>
   </section>
 
+  <!-- ACTIVE SCANNER -->
+  <section class="panel">
+    <p class="eyebrow">Active scanner — hunts eBay, Chrono24 &amp; WatchUSeek, every few hours</p>
+    <div id="scan-chips" class="chips"></div>
+    <div class="addrow">
+      <input id="scan-input" type="text" placeholder='brand + ref — e.g. Omega Speedmaster 311.30.42.30.01.005' autocomplete="off">
+      <button class="btn" onclick="addScan()">Add</button>
+    </div>
+    <p class="hint" id="scan-hint">Checks one specific watch against eBay, Chrono24 and WatchUSeek every <span id="scan-interval" class="mono">6h</span> — these sites fight automated access hard, so a source can go quiet or need a fix; a Discord warning fires if one looks stuck. Same syntax as Hunting above (quotes, <span class="mono">-exclude</span>, <span class="mono">&lt;9k</span>).</p>
+  </section>
+
   <div class="toolbar">
     <button class="btn ghost" onclick="sendTest()">Send test alert</button>
     <span class="grow"></span>
@@ -169,8 +187,15 @@
   </div>
   <div id="feed"></div>
 
+  <!-- SCANNER HITS -->
+  <div class="feed-head">
+    <h2>Scanner hits</h2>
+    <span id="scan-hit-count" class="count"></span>
+  </div>
+  <div id="scan-feed"></div>
+
   <footer>
-    Reads Reddit's public RSS — <span class="mono">no credentials</span>.<br>
+    Reddit via a logged-in old.reddit fetch — <span class="mono">RSS is gone</span>.<br>
     Alerts arrive on your phone through the Discord app.
   </footer>
 </div>
@@ -249,6 +274,31 @@ async function loadState(){
   }catch(e){ $("#status").textContent="connection error"; }
 }
 
+async function loadScans(){
+  try{
+    const s = await api("/api/scans");
+    const h = Math.round(s.interval/3600);
+    $("#scan-interval").textContent = h+"h";
+    $("#scan-chips").innerHTML = s.targets.length ? s.targets.map(w=>{
+      const fmt = t => /\s/.test(t) ? `"${t}"` : t;
+      const name = fmt(w.terms[0]||w.label);
+      const ref = w.terms.slice(1).map(fmt).join(" ");
+      const ex = w.exclude.length ? ` <span style="color:var(--faint)">−${esc(w.exclude.map(fmt).join(" "))}</span>`:"";
+      const cap = w.max_price ? ` <span class="cap-tag" title="only alert under this price">≤$${Math.round(w.max_price).toLocaleString()}</span>`:"";
+      return `<span class="chip scan"><span class="name">${esc(name)}</span>${ref?`<span class="ref">${esc(ref)}</span>`:""}${ex}${cap}<button class="run" title="check now" onclick="runScanNow(${w.id})">▶</button><button class="x" title="remove" onclick="delScan(${w.id})">×</button></span>`;
+    }).join("") : `<p class="empty">No active scans yet. Add a specific watch above to start hunting eBay, Chrono24 &amp; WatchUSeek.</p>`;
+    $("#scan-hit-count").textContent = s.hits.length ? `${s.hits.length} shown` : "";
+    $("#scan-feed").innerHTML = s.hits.length ? s.hits.map(x=>{
+      const priceTxt = x.price ? esc(x.price) : (x.price_val?`~$${Math.round(x.price_val).toLocaleString()}`:"");
+      return `<article class="alert scan">
+        <span class="reason scan">● Active scanner</span> <span class="src-badge">${esc(x.source)}</span>
+        <h3><a href="${esc(x.link)}" target="_blank" rel="noopener">${esc(x.title)}</a></h3>
+        <div class="meta">${priceTxt?`<span class="price">${priceTxt}</span><span class="sep">·</span>`:""}<span>${ago(x.ts)}</span></div>
+      </article>`;
+    }).join("") : `<div class="feed-empty">No scanner hits yet. Results from eBay, Chrono24 and WatchUSeek show up here once a scan target is added.</div>`;
+  }catch(e){}
+}
+
 async function loadAlerts(){
   try{
     const a = await api("/api/alerts?limit=40");
@@ -281,6 +331,19 @@ async function addUser(){
 }
 async function delUser(name){ try{ await api(`/api/users/by-name/${encodeURIComponent(name)}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err"); } }
 async function sendTest(){ try{ await api("/api/test",{method:"POST"}); toast("Test sent — check Discord.","ok"); }catch(e){ toast(e.message,"err"); } }
+
+async function addScan(){
+  const inp=$("#scan-input"), raw=inp.value.trim(); if(!raw) return;
+  const {terms,exclude,max_price}=parseWatch(raw);
+  try{ await api("/api/scans",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({terms,exclude,max_price})}); inp.value=""; toast("Scan target added — checked on the next cycle.","ok"); loadScans(); }
+  catch(e){ toast(e.message,"err"); }
+}
+async function delScan(id){ try{ await api(`/api/scans/${id}`,{method:"DELETE"}); loadScans(); }catch(e){ toast(e.message,"err"); } }
+async function runScanNow(id){
+  toast("Checking eBay, Chrono24 & WatchUSeek — this can take up to a minute…");
+  try{ const r=await api(`/api/scans/${id}/run-now`,{method:"POST"}); toast(r.sent?`${r.sent} new hit(s) sent to Discord.`:"Checked — no new matches.","ok"); loadScans(); }
+  catch(e){ toast(e.message,"err"); }
+}
 
 // ---- price history ----
 const MONTHS=["","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -353,10 +416,12 @@ document.addEventListener("keydown",e=>{ if(e.key==="Escape") closePrices(); });
 
 $("#watch-input").addEventListener("keydown",e=>{if(e.key==="Enter")addWatch();});
 $("#user-input").addEventListener("keydown",e=>{if(e.key==="Enter")addUser();});
+$("#scan-input").addEventListener("keydown",e=>{if(e.key==="Enter")addScan();});
 
-loadState(); loadAlerts();
+loadState(); loadAlerts(); loadScans();
 setInterval(loadState, 8000);
 setInterval(loadAlerts, 12000);
+setInterval(loadScans, 30000);
 </script>
 </body>
 </html>

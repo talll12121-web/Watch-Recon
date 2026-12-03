@@ -77,6 +77,15 @@ trading tools, without touching them.
   `<9k` or `<$3,000` sets a per-watch price cap (listings priced over the cap
   are dropped even if the terms match). Example:
   `"jump hour" -quartz <3k` → phrase "jump hour", excludes "quartz", caps at $3,000.
+- **Active scanner** — a separate background thread (`scanner_poller`/`scan_sources_once`
+  in `app.py`) from the main r/Watchexchange poller, running every `SCAN_INTERVAL`.
+  Scan targets live in their own `scan_watches` table (same term/exclude/budget
+  shape as `watches`, via the same `parse_watch_query`), dedup is per
+  `(source, scan_id, ext_id)` in `scan_seen` so two targets matching the same
+  listing don't suppress each other, and hits are recorded to `scan_hits`
+  (last 200, shown in its own UI feed) and alerted to Discord with a 🔭 embed.
+  A newly-added target primes silently on its first automatic check (like the
+  main poller) unless triggered via "run now", which always alerts.
 - **Auth** — session-cookie login (`templates/login.html`, any username +
   `APP_PASSWORD`) rather than HTTP Basic Auth, specifically so an iOS
   home-screen PWA install stays logged in. Session key is `SECRET_KEY` if set,
@@ -103,7 +112,7 @@ trading tools, without touching them.
 | `watch-tracker.service` | the actual systemd unit running in production on the VPS |
 | `requirements.txt` | flask, gunicorn, requests, feedparser, python-dotenv, playwright |
 | `Procfile`, `Dockerfile` | **legacy** — kept working for an optional Railway/Render/container deploy, but production runs via `watch-tracker.service` on a VPS, not these |
-| `test_deals.py`, `test_quotes.py`, `test_tags.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching |
+| `test_deals.py`, `test_quotes.py`, `test_tags.py`, `test_scanner.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching, active-scanner matching/price parsing |
 | `.env.example` | env var template |
 | `README.md` | setup + deploy guide |
 
@@ -140,7 +149,9 @@ trading tools, without touching them.
 | `ARCTIC_SHIFT_API` | no | `arctic-shift.photon-reddit.com/...` | free Reddit archive used for price backfill |
 | `COMP_BACKFILL_DAYS` / `COMP_LOOKBACK_DAYS` / `COMP_MIN_SAMPLES` | no | `365` / `90` / `5` | history window + minimum sample size for a median |
 | `PORT` | no | `8000` | |
-| `TRACKER_SKIP_POLLER` | no | unset | set `1` to import the app without starting the background poller (used by tests) |
+| `TRACKER_SKIP_POLLER` | no | unset | set `1` to import the app without starting either background poller (used by tests) |
+| `ACTIVE_SCAN_INTERVAL_SECONDS` | no | `21600` (6h) | active-scanner cadence |
+| `ACTIVE_SCAN_SOURCES` | no | `ebay,chrono24,watchuseek` | comma-separated; drop a source here if it's reliably blocked |
 
 ## Status
 ✅ Built, tested, **and deployed** — running 24/7 as `watch-tracker.service` on
@@ -149,9 +160,24 @@ Arctic Shift (e.g. ~$10,500 median for a Submariner 16610, ~$6,050 for a
 Speedmaster Professional, from 90-day samples at last check).
 ✅ Logged-in old.reddit fetch, deal scoring, quoted-phrase search, PWA login —
 all live and in day-to-day use.
-❌ Quote support in the *add-watch box itself* — not done; phrases are set by
-asking to have a specific one added, not typed with `"quotes"` from the UI yet
-(parsing already supports it once typed into the DB).
+✅ Quote support in the add-watch box itself — this was already live in the UI
+(the earlier note here saying otherwise was stale; the input placeholder and
+hint text already describe `"phrase"`/`-exclude`/`<budget>` syntax directly).
+🧪 **Active scanner (new, unverified against real traffic)** — a second
+background job that hunts one or more user-picked watches (brand/model/ref)
+across eBay, Chrono24 and WatchUSeek every `ACTIVE_SCAN_INTERVAL_SECONDS`
+(default 6h), added via its own "Active scanner" panel in the UI. All three
+sources run real anti-bot defenses that were confirmed by hand before this was
+built — eBay's WAF blocks a plain request outright, Chrono24 sits behind a
+Cloudflare Managed Challenge, WatchUSeek runs a proof-of-work + headless-browser
+fingerprint check — and the HTML selectors in `scan_ebay`/`scan_chrono24`/
+`scan_watchuseek` in `app.py` are a best-effort guess, never verified against a
+real unblocked listings page (every direct fetch while building this got
+challenged). Expect to need a correction pass once it runs for real; each
+source alerts to Discord (rate-limited, max 1/12h) after 5 consecutive
+blocked/errored checks so you find out instead of silently getting nothing.
+Use the chip's "run now" (▶) button or `POST /api/scans/<id>/run-now` to test a
+target immediately instead of waiting for the next cycle.
 
 ## Gotchas / constraints
 - Single gunicorn worker only (`workers=1` in `gunicorn.conf.py`) — multiple
@@ -180,10 +206,19 @@ asking to have a specific one added, not typed with `"quotes"` from the UI yet
   Reddit cookie file.
 - iPhone cannot host the poller (iOS kills background tasks) — it only
   receives alerts via Discord and manages watches via the installed PWA.
+- The active scanner's eBay/Chrono24/WatchUSeek fetchers use the *same*
+  Playwright/Chromium install as the Reddit fetcher — no extra setup needed,
+  but it does mean more headless-browser launches per cycle (one per
+  source × target that needs the browser fallback), which is part of why its
+  interval defaults to hours, not minutes, unlike the main poller.
 
 ## Optional follow-ups (not done yet)
-- Quote-typing support directly in the add-watch box's UI (parser already
-  supports it; just needs the input box wired up).
+- Verify the active scanner's eBay/Chrono24/WatchUSeek selectors against real
+  (unblocked) listing pages and fix whatever's wrong — they were written
+  without ever seeing one, by design/necessity (see Status above).
+- If WatchUSeek or eBay prove reliably unscrapable too, eBay has a free
+  official Browse API (needs a one-time developer account) as a fallback —
+  deliberately not used initially since scraping was the chosen tradeoff here.
 - Distinguish box/papers vs. watch-only in price comps.
 - Native iOS push via ntfy/Pushover alongside Discord (not pursued — Discord
   already covers it).

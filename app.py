@@ -60,6 +60,13 @@ COMP_LOOKBACK_DAYS = int(os.environ.get("COMP_LOOKBACK_DAYS", "90"))
 COMP_MIN_SAMPLES = int(os.environ.get("COMP_MIN_SAMPLES", "5"))
 COMP_BACKFILL_META = "_comps_backfill"
 
+# Active scanner: hunts a small set of user-picked watches (brand/model/ref) across sites
+# OTHER than r/Watchexchange, on a much slower cadence than the main poller. See the
+# "active scanner" section below for why this is expected to be unreliable.
+SCAN_INTERVAL = int(os.environ.get("ACTIVE_SCAN_INTERVAL_SECONDS", str(6 * 3600)))
+SCAN_SOURCES = [s.strip().lower() for s in
+                os.environ.get("ACTIVE_SCAN_SOURCES", "ebay,chrono24,watchuseek").split(",") if s.strip()]
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("tracker")
 
@@ -130,6 +137,18 @@ def init_db():
         );
         CREATE INDEX IF NOT EXISTS price_comps_model_ts ON price_comps(model, created_utc);
         """)
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS scan_watches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT, terms TEXT, exclude TEXT, max_price REAL, created REAL);
+        CREATE TABLE IF NOT EXISTS scan_seen (
+            source TEXT NOT NULL, scan_id INTEGER NOT NULL, ext_id TEXT NOT NULL, ts REAL,
+            PRIMARY KEY (source, scan_id, ext_id));
+        CREATE TABLE IF NOT EXISTS scan_hits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id INTEGER, source TEXT, title TEXT, link TEXT,
+            price TEXT, price_val REAL, ts REAL);
+        """)
         for table, col, decl in (("watches", "max_price", "REAL"),
                                  ("alerts", "price_val", "REAL"),
                                  ("alerts", "market_median", "REAL"),
@@ -158,6 +177,15 @@ def load_watches():
 def load_users():
     with db() as c:
         return [r["username"] for r in c.execute("SELECT username FROM users ORDER BY created").fetchall()]
+
+
+def load_scan_watches():
+    with db() as c:
+        rows = c.execute("SELECT * FROM scan_watches ORDER BY created").fetchall()
+    return [{"id": r["id"], "label": r["label"],
+             "terms": json.loads(r["terms"] or "[]"),
+             "exclude": json.loads(r["exclude"] or "[]"),
+             "max_price": r["max_price"]} for r in rows]
 
 
 # ----------------------------------------------------------------------------- RSS + matching
@@ -1137,6 +1165,300 @@ def _record_poll_result(ok, err=None):
         os._exit(3)
 
 
+# ----------------------------------------------------------------------------- active scanner
+# A second, much slower background job: hunts specific watches (brand/model/ref — not the
+# broad r/Watchexchange term-matching above) across sites that aren't Reddit. None of them
+# offer a feed, so this scrapes search-results pages directly, on ACTIVE_SCAN_INTERVAL_SECONDS
+# (default 6h).
+#
+# All three sources run real anti-bot defenses, confirmed by hand before this was built: eBay
+# returns a WAF "Error Page" block on a plain request; Chrono24 sits behind a Cloudflare
+# Managed Challenge (needs real JS + cookies, its hardest tier); WatchUSeek runs a custom
+# proof-of-work + headless-browser fingerprint check. We try a plain request first, then a
+# real headless Chromium page (same approach as the old.reddit fetcher above) as a fallback.
+# Expect this to be unreliable and need rework over time — the same way Reddit RSS did — not a
+# bug to chase blindly. Each source tracks consecutive failures and posts a (rate-limited)
+# Discord warning if one looks persistently blocked, so you find out rather than silently
+# getting nothing. The exact HTML selectors below are a best effort against each site's public
+# markup — none of them could be verified against a real, unblocked listings page while this
+# was written (every direct fetch got challenged), so expect to need a correction pass once
+# this runs for real and you can compare its hits against what you see in a browser.
+SCAN_FAIL_THRESHOLD = 5          # consecutive blocked/errored checks before warning
+SCAN_FAIL_ALERT_EVERY = 12 * 3600
+_scan_fail_streak = {}           # source -> consecutive-failure count (in-process; resets on restart)
+
+SCAN_LABELS = {"ebay": "eBay", "chrono24": "Chrono24", "watchuseek": "WatchUSeek"}
+SCAN_COLOR = {"ebay": 0xE53238, "chrono24": 0x1A253C, "watchuseek": 0x2E7D32}
+
+
+def _scan_alert_file(source):
+    return os.path.join(os.path.dirname(DB_PATH) or ".", f".scan_fail_{source}_ts")
+
+
+def _scan_blocked(source, detail):
+    log.warning("Active scanner: %s looks blocked (%s)", source, detail)
+    _scan_fail_streak[source] = _scan_fail_streak.get(source, 0) + 1
+    if _scan_fail_streak[source] < SCAN_FAIL_THRESHOLD or not DISCORD_WEBHOOK_URL:
+        return
+    fp = _scan_alert_file(source)
+    try:
+        last = float(open(fp).read().strip())
+    except Exception:
+        last = 0.0
+    if time.time() - last < SCAN_FAIL_ALERT_EVERY:
+        return
+    try:
+        requests.post(DISCORD_WEBHOOK_URL, json={"content":
+            f"⚠️ WatchExchange Tracker: the active scanner's {SCAN_LABELS.get(source, source)} check "
+            f"has failed {_scan_fail_streak[source]} times in a row ({detail}). It may be blocked "
+            "and need a fix — expected to happen eventually, the same way Reddit RSS did."},
+            timeout=15)
+        with open(fp, "w") as f: f.write(str(time.time()))
+    except Exception as e:
+        log.warning("Scanner-block alert failed: %s", e)
+
+
+def _scan_ok(source):
+    _scan_fail_streak[source] = 0
+
+
+def _scan_get(url, referer=None):
+    """Plain request with browser-like headers. Returns (status, text); (0, '') on error."""
+    headers = {"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9",
+               "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+    if referer: headers["Referer"] = referer
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        return r.status_code, r.text
+    except Exception as e:
+        log.warning("Scanner GET failed %s: %s", url, e)
+        return 0, ""
+
+
+def _scan_pw_render(url, wait_selector=None, wait_ms=4000):
+    """Real headless Chromium page, for sources whose bot check needs JS/cookies to pass."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as e:
+        return "", f"playwright unavailable: {e}"
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True, args=["--disable-dev-shm-usage", "--disable-gpu"])
+            try:
+                ctx = b.new_context(user_agent=BROWSER_UA, locale="en-US")
+                pg = ctx.new_page()
+                pg.goto(url, wait_until="domcontentloaded", timeout=45000)
+                if wait_selector:
+                    try: pg.wait_for_selector(wait_selector, timeout=wait_ms)
+                    except Exception: pass
+                else:
+                    pg.wait_for_timeout(wait_ms)
+                return pg.content(), None
+            finally:
+                b.close()
+    except Exception as e:
+        return "", f"{type(e).__name__}: {e}"
+
+
+def _scan_price_val(text):
+    # Handles both "$6,200.50" (US) and "€8.500,00" / "€8.500" (EU thousands-separator)
+    # formats, since Chrono24 prices are typically EU-formatted.
+    m = re.search(r"[\d.,]+", text or "")
+    if not m:
+        return None
+    num = m.group(0)
+    if "," in num and "." in num:
+        num = (num.replace(".", "").replace(",", ".") if num.rfind(",") > num.rfind(".")
+               else num.replace(",", ""))
+    elif "," in num:
+        num = (num.replace(",", ".") if re.search(r",\d{2}$", num) else num.replace(",", ""))
+    elif "." in num and not re.search(r"\.\d{2}$", num):
+        num = num.replace(".", "")
+    try:
+        return float(num)
+    except ValueError:
+        return None
+
+
+def scan_ebay(query):
+    url = "https://www.ebay.com/sch/i.html?_nkw=" + requests.utils.quote(query) + "&_sop=10"  # newest first
+    status, text = _scan_get(url, referer="https://www.ebay.com/")
+    if status != 200 or "error page | ebay" in text[:2000].lower():
+        text, err = _scan_pw_render(url, wait_selector="li.s-item")
+        if err or not text or "error page | ebay" in text[:2000].lower():
+            _scan_blocked("ebay", err or f"HTTP {status}")
+            return []
+    hits = []
+    for chunk in re.findall(r'<li class="s-item[^"]*">(.*?)(?=<li class="s-item|</ul)', text, re.S):
+        link_m = re.search(r'<a class="s-item__link"[^>]*href="([^"]+)"', chunk)
+        title_m = re.search(r's-item__title[^"]*"[^>]*>(?:<span[^>]*>)?([^<]+)', chunk)
+        price_m = re.search(r's-item__price">([^<]+)<', chunk)
+        if not (link_m and title_m and price_m):
+            continue
+        title = html.unescape(title_m.group(1)).strip()
+        if not title or title.lower() in ("shop on ebay", "new listing"):
+            continue
+        link = link_m.group(1).split("?")[0]
+        idm = re.search(r"/itm/(\d+)", link)
+        price_text = html.unescape(price_m.group(1)).strip()
+        hits.append({"ext_id": idm.group(1) if idm else link, "title": title, "link": link,
+                     "price_text": price_text, "price_val": _scan_price_val(price_text)})
+    _scan_ok("ebay")
+    return hits
+
+
+def scan_chrono24(query):
+    url = "https://www.chrono24.com/search/index.htm?query=" + requests.utils.quote(query)
+    text, err = _scan_pw_render(url, wait_selector="a.js-article-item", wait_ms=9000)
+    if err:
+        _scan_blocked("chrono24", err)
+        return []
+    low = text.lower()
+    if "enable javascript and cookies" in low or "checking your browser" in low or "cf-chl" in low:
+        _scan_blocked("chrono24", "Cloudflare Managed Challenge not passed")
+        return []
+    hits = []
+    for m in re.finditer(r'<a([^>]+class="[^"]*article-item[^"]*"[^>]*)>(.*?)</a>', text, re.S):
+        attrs, inner = m.group(1), m.group(2)
+        href_m = re.search(r'href="([^"]+)"', attrs)
+        if not href_m:
+            continue
+        title_m = re.search(r'(?:title|data-title)="([^"]+)"', attrs) or re.search(r'>\s*([^<]{6,120})\s*<', inner)
+        price_m = re.search(r'([€$£]\s?[\d.,]+)', inner)
+        title = html.unescape(title_m.group(1)).strip() if title_m else ""
+        if not title:
+            continue
+        link = href_m.group(1)
+        if link.startswith("/"): link = "https://www.chrono24.com" + link
+        price_text = price_m.group(1) if price_m else ""
+        idm = re.search(r"--id(\d+)\.htm", link) or re.search(r"/(\d+)\.htm", link)
+        hits.append({"ext_id": idm.group(1) if idm else link, "title": title, "link": link,
+                     "price_text": price_text, "price_val": _scan_price_val(price_text)})
+    _scan_ok("chrono24")
+    return hits
+
+
+def scan_watchuseek(query):
+    url = "https://www.watchuseek.com/search/?q=" + requests.utils.quote(query) + "&o=date"
+    text, err = _scan_pw_render(url, wait_selector="a[href*='/threads/'], a[href*='showthread']", wait_ms=9000)
+    if err:
+        _scan_blocked("watchuseek", err)
+        return []
+    low = text.lower()
+    if "pow_challenge_data" in low or "checking your browser" in low:
+        _scan_blocked("watchuseek", "anti-bot challenge not passed")
+        return []
+    hits, seen_links = [], set()
+    for m in re.finditer(r'<a[^>]+href="([^"]*(?:/threads/|showthread\.php)[^"]*)"[^>]*>([^<]{4,120})</a>', text):
+        link, title = m.group(1), html.unescape(m.group(2)).strip()
+        if link in seen_links:
+            continue
+        seen_links.add(link)
+        if link.startswith("/"): link = "https://www.watchuseek.com" + link
+        if not title or title.lower() in ("reply", "quote", "watchuseek"):
+            continue
+        idm = re.search(r"\.(\d+)/?$", link) or re.search(r"[?&]t=(\d+)", link)
+        hits.append({"ext_id": idm.group(1) if idm else link, "title": title, "link": link,
+                     "price_text": "", "price_val": None})
+    _scan_ok("watchuseek")
+    return hits
+
+
+SCAN_FETCHERS = {"ebay": scan_ebay, "chrono24": scan_chrono24, "watchuseek": scan_watchuseek}
+
+
+def _scan_match(terms, exclude, max_price, hit):
+    hay = (hit["title"] or "").lower()
+    if not all(t.lower() in hay for t in terms):
+        return False
+    if any(x.lower() in hay for x in exclude):
+        return False
+    if max_price and hit.get("price_val") and hit["price_val"] > max_price:
+        return False
+    return True
+
+
+def _send_scan_discord(hit, source, reason):
+    if not DISCORD_WEBHOOK_URL:
+        log.error("No DISCORD_WEBHOOK_URL set — cannot send."); return False
+    embed = {"title": (hit["title"] or "(no title)")[:250], "url": hit["link"],
+             "description": reason, "color": SCAN_COLOR.get(source, 0x6F8CFF),
+             "fields": [{"name": "Source", "value": SCAN_LABELS.get(source, source), "inline": True}],
+             "footer": {"text": "WatchExchange Tracker — active scanner"}}
+    if hit.get("price_text"):
+        embed["fields"].append({"name": "Price", "value": hit["price_text"], "inline": True})
+    for _ in range(4):
+        resp = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": [embed]}, timeout=15)
+        if resp.status_code in (200, 204): return True
+        if resp.status_code == 429:
+            time.sleep(float(resp.json().get("retry_after", 2)) + 0.5); continue
+        log.error("Discord failed (%s): %s", resp.status_code, resp.text[:200]); return False
+    return False
+
+
+def scan_sources_once(targets=None, force_alert=False):
+    """Run every configured source against every scan target once. force_alert=True (used by
+    the manual "run now" API) sends/records a match even on a target's first-ever run; the
+    automatic background cycle leaves it False so a newly-added target primes silently instead
+    of dumping every already-existing match into Discord at once."""
+    targets = targets if targets is not None else load_scan_watches()
+    if not targets:
+        return 0
+    sent = 0
+    first = True
+    for source in SCAN_SOURCES:
+        fetch = SCAN_FETCHERS.get(source)
+        if not fetch:
+            continue
+        for t in targets:
+            if not first:
+                time.sleep(random.uniform(1.5, 3))   # be gentle between fetches
+            first = False
+            with db() as c:
+                target_primed = c.execute(
+                    "SELECT 1 FROM scan_seen WHERE scan_id=? LIMIT 1", (t["id"],)).fetchone() is not None
+            try:
+                hits = fetch(" ".join(t["terms"]))
+            except Exception as e:
+                _scan_blocked(source, f"{type(e).__name__}: {e}")
+                continue
+            for h in hits:
+                if not _scan_match(t["terms"], t["exclude"], t["max_price"], h):
+                    continue
+                with db() as c:
+                    dup = c.execute("SELECT 1 FROM scan_seen WHERE source=? AND scan_id=? AND ext_id=?",
+                                    (source, t["id"], h["ext_id"])).fetchone()
+                    if dup:
+                        continue
+                    c.execute("INSERT OR IGNORE INTO scan_seen VALUES (?,?,?,?)",
+                              (source, t["id"], h["ext_id"], time.time()))
+                if not target_primed and not force_alert:
+                    log.info("[scanner priming] %s: would alert %s", source, h["title"][:70])
+                    continue
+                reason = f'🔭 Active scanner — {SCAN_LABELS[source]} match for "{t["label"]}"'
+                ok = _send_scan_discord(h, source, reason)
+                with db() as c:
+                    c.execute("INSERT INTO scan_hits (scan_id,source,title,link,price,price_val,ts) "
+                              "VALUES (?,?,?,?,?,?,?)",
+                              (t["id"], source, h["title"], h["link"], h.get("price_text") or "",
+                               h.get("price_val"), time.time()))
+                    c.execute("DELETE FROM scan_hits WHERE id NOT IN "
+                              "(SELECT id FROM scan_hits ORDER BY ts DESC LIMIT 200)")
+                if ok:
+                    sent += 1
+    return sent
+
+
+def scanner_poller():
+    while True:
+        try:
+            n = scan_sources_once()
+            if n: log.info("Active scanner sent %d alert(s).", n)
+        except Exception as e:
+            log.exception("Active scanner cycle failed: %s", e)
+        time.sleep(max(300, SCAN_INTERVAL + random.uniform(-120, 300)))   # jitter
+
+
 def poller():
     init_db()
     threading.Thread(target=_safe_backfill, daemon=True).start()
@@ -1346,6 +1668,56 @@ def api_test():
             else (jsonify({"error": f"Discord returned {r.status_code}"}), 400))
 
 
+@app.route("/api/scans")
+@protected
+def api_scans():
+    with db() as c:
+        rows = c.execute("SELECT * FROM scan_hits ORDER BY ts DESC LIMIT 60").fetchall()
+    return jsonify({"targets": load_scan_watches(), "hits": [dict(r) for r in rows],
+                     "sources": SCAN_SOURCES, "interval": SCAN_INTERVAL})
+
+
+@app.route("/api/scans", methods=["POST"])
+@protected
+def add_scan():
+    d = request.get_json(force=True) or {}
+    parsed = parse_watch_query(d.get("query") or "")
+    terms = parsed["terms"]
+    exclude = d.get("exclude") or parsed["exclude"]
+    try:
+        max_price = float(d["max_price"]) if d.get("max_price") not in (None, "") else parsed["max_price"]
+    except (TypeError, ValueError):
+        max_price = parsed["max_price"]
+    if not terms:
+        return jsonify({"error": "Enter a model or reference, e.g. 'Omega Speedmaster 311.30.42.30.01.005'."}), 400
+    label = (d.get("label") or " ".join(terms)).strip()
+    with db() as c:
+        c.execute("INSERT INTO scan_watches (label,terms,exclude,max_price,created) VALUES (?,?,?,?,?)",
+                  (label, json.dumps(terms), json.dumps(exclude), max_price, time.time()))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/scans/<int:sid>", methods=["DELETE"])
+@protected
+def del_scan(sid):
+    with db() as c: c.execute("DELETE FROM scan_watches WHERE id=?", (sid,))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/scans/<int:sid>/run-now", methods=["POST"])
+@protected
+def run_scan_now(sid):
+    t = next((x for x in load_scan_watches() if x["id"] == sid), None)
+    if not t:
+        return jsonify({"error": "Unknown scan target."}), 404
+    try:
+        sent = scan_sources_once(targets=[t], force_alert=True)
+    except Exception as e:
+        log.exception("Manual scan run failed")
+        return jsonify({"error": f"Scan failed: {e}"}), 502
+    return jsonify({"ok": True, "sent": sent})
+
+
 # ----------------------------------------------------------------------------- start poller (once)
 def start_poller_once():
     if getattr(start_poller_once, "_started", False): return
@@ -1354,8 +1726,16 @@ def start_poller_once():
     log.info("Poller thread started (every %ss, r/%s).", POLL_INTERVAL, SUBREDDIT)
 
 
+def start_scanner_once():
+    if getattr(start_scanner_once, "_started", False): return
+    start_scanner_once._started = True
+    threading.Thread(target=scanner_poller, daemon=True).start()
+    log.info("Active scanner thread started (every %ss, sources=%s).", SCAN_INTERVAL, ",".join(SCAN_SOURCES))
+
+
 if os.environ.get("TRACKER_SKIP_POLLER") != "1":
     start_poller_once()
+    start_scanner_once()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
