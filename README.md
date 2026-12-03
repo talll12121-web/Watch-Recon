@@ -115,14 +115,6 @@ so only one background poller runs.
   exact model (backfilled from the Arctic Shift archive); listings significantly
   under median get a 🔥 deal alert and show up on that watch's price-history
   chart.
-- **Active scanner:** a separate "Active scanner" section hunts one or more
-  specific watches (brand/model/ref, same syntax as Hunting) across **eBay,
-  Chrono24 and WatchUSeek** — sites with no feed of their own — every few
-  hours (6h by default). Use the ▶ button on a scan chip to check it
-  immediately instead of waiting. These sites run real anti-bot defenses
-  (Cloudflare, proof-of-work challenges, WAF blocks), so results can be
-  inconsistent or a source can go quiet for a while — that's expected, and
-  you'll get a Discord warning if one looks persistently blocked.
 - Changes are live — no restart.
 
 ## Notes
