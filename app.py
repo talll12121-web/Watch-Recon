@@ -4,7 +4,7 @@ WatchExchange Tracker — web app edition
 ---------------------------------------
 A small Flask app you host on an always-on machine (cloud worker, VPS, Pi).
 
-  * Reads Reddit's PUBLIC RSS feeds — no Reddit account, app, or credentials.
+  * Reads logged-in old.reddit listings via Playwright (Reddit killed RSS 2026-11-13).
   * Background thread polls r/WatchExchange + any followed users on a schedule.
   * Matches your tracked watches, sends a Discord notification (lands on your
     phone via the Discord app), and records the alert.
@@ -51,28 +51,51 @@ USER_AGENT = os.environ.get("USER_AGENT", "watchexchange-tracker/1.0 (personal R
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")          # if set, the UI requires it
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "tracker.db"))
 NOTIFY_ON_FIRST_RUN = os.environ.get("NOTIFY_ON_FIRST_RUN", "false").lower() == "true"
-# Price-history feature: historical asking prices from pullpush.io (Pushshift mirror).
-PRICE_SINCE = os.environ.get("PRICE_SINCE", "2025-01-01")   # earliest month to chart
-PRICE_CACHE_TTL = int(os.environ.get("PRICE_CACHE_TTL_SECONDS", "43200"))  # 12h
-PRICE_MAX_PAGES = int(os.environ.get("PRICE_MAX_PAGES", "6"))   # pullpush pages (100 each) per lookup
+# Price-check models: r/Watchexchange asking prices, backfilled from Arctic Shift
+# and updated from live polls. Brand-wide user watch terms are never used as medians.
 DEAL_THRESHOLD_PCT = float(os.environ.get("DEAL_THRESHOLD_PCT", "12"))  # flag listings this % under median
-PULLPUSH_API = "https://api.pullpush.io/reddit/search/submission/"
+ARCTIC_SHIFT_API = os.environ.get("ARCTIC_SHIFT_API", "https://arctic-shift.photon-reddit.com/api/posts/search")
+COMP_BACKFILL_DAYS = int(os.environ.get("COMP_BACKFILL_DAYS", "365"))
+COMP_LOOKBACK_DAYS = int(os.environ.get("COMP_LOOKBACK_DAYS", "90"))
+COMP_MIN_SAMPLES = int(os.environ.get("COMP_MIN_SAMPLES", "5"))
+COMP_BACKFILL_META = "_comps_backfill"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s  %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("tracker")
+
+
+class _RedactWebhook(logging.Formatter):
+    def format(self, record):
+        out = super().format(record)
+        return re.sub(r"/api/webhooks/[^\s'\")]+", "/api/webhooks/<redacted>", out)
+
+
+for _h in logging.getLogger().handlers:
+    _h.setFormatter(_RedactWebhook(_h.formatter._fmt if _h.formatter else None,
+                                   _h.formatter.datefmt if _h.formatter else None))
 
 COLOR = {"watch": 3066993, "user": 3447003, "both": 15844367, "deal": 13215543}   # deal = gold
 
 _state = {"last_poll": None, "last_error": None}
 
 # ----------------------------------------------------------------------------- database
+class ClosingConnection(sqlite3.Connection):
+    """`with db() as c:` commits/rolls back AND closes (stock sqlite3 only commits,
+    which leaked one fd pair per call on Python 3.14 until 'Too many open files')."""
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def db():
     # A cloud volume (e.g. Railway /data) may be absent or mount after boot; create the
     # parent dir so SQLite can't hard-fail with "unable to open database file".
     d = os.path.dirname(DB_PATH)
     if d:
         os.makedirs(d, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(DB_PATH, timeout=10, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
@@ -93,6 +116,19 @@ def init_db():
             post_id TEXT, title TEXT, link TEXT, author TEXT,
             price TEXT, reason TEXT, kind TEXT, ts REAL);
         CREATE TABLE IF NOT EXISTS price_cache (k TEXT PRIMARY KEY, ts REAL, json TEXT);
+        """)
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS price_comps (
+            post_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            price REAL NOT NULL,
+            created_utc REAL NOT NULL,
+            title TEXT,
+            source TEXT,
+            ts REAL,
+            PRIMARY KEY (post_id, model)
+        );
+        CREATE INDEX IF NOT EXISTS price_comps_model_ts ON price_comps(model, created_utc);
         """)
         for table, col, decl in (("watches", "max_price", "REAL"),
                                  ("alerts", "price_val", "REAL"),
@@ -125,7 +161,9 @@ def load_users():
 
 
 # ----------------------------------------------------------------------------- RSS + matching
-TAG_RE = re.compile(r"\[([A-Za-z]{2,4})\]")
+# Bracketed title tags, incl. combined ones like [WTS/WTT], [WTT / WTS], [WTS-WTT], [wts,wtt].
+TAG_RE = re.compile(r"\[([A-Za-z]{2,4}(?:\s*[/\\,&|+-]\s*[A-Za-z]{2,4})*)\]")
+TAG_SPLIT_RE = re.compile(r"\s*[/\\,&|+-]\s*")
 PRICE_RE = re.compile(r"\$\s?\d[\d,]*")
 IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"', re.I)
 
@@ -162,7 +200,8 @@ def time_of(e):
     return time.mktime(t) if t else time.time()
 
 
-def tags_of(title): return [t.upper() for t in TAG_RE.findall(title or "")]
+def tags_of(title):
+    return [t.upper() for grp in TAG_RE.findall(title or "") for t in TAG_SPLIT_RE.split(grp.strip()) if t]
 def price_of(text):
     m = PRICE_RE.search(text or ""); return m.group(0).replace(" ", "") if m else None
 
@@ -175,6 +214,74 @@ def flair_of(entry):
         if FLAIR_RANGE_RE.search(term) or FLAIR_PLUS_RE.search(term):
             return term
     return None
+
+
+
+def parse_watch_query(raw):
+    """Split a watch query into terms, exclusions, and an optional budget.
+
+    Text in straight or curly double quotes is one term (a phrase). A leading
+    minus makes a word or a quoted phrase an exclusion (e.g. -quartz or
+    -"pvd coated"). A token like <9k or <$3,000 sets max_price. Unquoted
+    words stay individual terms, matching the old space-split behavior.
+    """
+    terms, exclude = [], []
+    max_price = None
+    s = (raw or "").strip()
+    n = len(s)
+    i = 0
+    quotes = set('"\u201c\u201d')
+
+    def is_quote(ch):
+        return ch in quotes
+
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        negated = False
+        if s[i] == "-" and i + 1 < n and (is_quote(s[i + 1]) or not s[i + 1].isspace()):
+            negated = True
+            i += 1
+
+        if i < n and is_quote(s[i]):
+            i += 1
+            buf = []
+            while i < n and not is_quote(s[i]):
+                buf.append(s[i])
+                i += 1
+            if i < n and is_quote(s[i]):
+                i += 1
+            token = "".join(buf).strip()
+            if not token:
+                continue
+            if negated:
+                exclude.append(token)
+            else:
+                terms.append(token)
+            continue
+
+        start = i
+        while i < n and not s[i].isspace():
+            i += 1
+        w = s[start:i]
+        if not w:
+            continue
+        budget = re.match(r"^<\$?([\d,]+)k?$", w, re.I)
+        if not negated and budget:
+            v = float(budget.group(1).replace(",", ""))
+            if w.lower().endswith("k"):
+                v *= 1000
+            if v > 0:
+                max_price = v
+        elif negated:
+            exclude.append(w)
+        else:
+            terms.append(w)
+
+    return {"terms": terms, "exclude": exclude, "max_price": max_price}
 
 
 def watch_hits(title, body, watches):
@@ -243,133 +350,391 @@ def _median(vals):
     return float(v[m]) if n % 2 else (v[m - 1] + v[m]) / 2.0
 
 
-def fetch_page(q, after_ts, before_ts):
-    # Newest up to 100 listings in [after_ts, before_ts). Returns (data, ok);
-    # ok=False means rate-limited/errored out → caller stops and keeps partial data.
-    params = {"subreddit": SUBREDDIT, "q": q, "after": int(after_ts), "before": int(before_ts),
-              "size": 100, "sort": "desc", "sort_type": "created_utc"}
-    for attempt in range(5):
-        try:
-            r = requests.get(PULLPUSH_API, headers={"User-Agent": USER_AGENT},
-                             params=params, timeout=40)
-        except Exception as e:
-            log.warning("pullpush error: %s", e); time.sleep(3 * (attempt + 1) + random.random()); continue
-        if r.status_code == 200:
-            return r.json().get("data", []), True
-        if r.status_code in (429, 500, 502, 503):        # transient — back off and retry
-            time.sleep(4 * (attempt + 1) + random.random() * 2); continue
-        log.warning("pullpush HTTP %s", r.status_code); return [], False
-    return [], False
+# ---- price-check models (added scoring layer; independent of user watch terms) ----
+# 16610  = Submariner Date (steel, black/blue bezel). 16610LV "Kermit" is kept separate.
+#          16600 is the Sea-Dweller and must never match here. 116610 contains the
+#          digits 16610, so refs are matched with digit boundaries.
+# 116610LN = Submariner Date 40mm ceramic, black bezel (bare "116610" is treated as LN).
+# 116610LV = "Hulk" green bezel, scored separately so it doesn't skew the LN median.
+# 126610 is the 41mm successor and is not included.
+# Speedmaster Moonwatch / Professional: only the standard steel 42mm references
+#   3570.50 / 3570.50.00, 3572.50 / 3572.50.00,
+#   311.30.42.30.01.xxx (cal. 1861 steel), 310.30.42.50.01.xxx (cal. 3861 steel),
+#   plus a conservative text fallback (Professional/Moonwatch + 42mm or 1861/3861).
+#   Racing, Reduced, Broad Arrow, Dark Side, FOIS, '57, Snoopy, Alaska, Tintin,
+#   gold/two-tone, and vintage 105/145 references are left unmatched (or would
+#   belong in a different bucket) so they cannot pull the median off.
+PRICE_MODELS = {
+    "submariner_16610":    {"label": "Rolex Submariner 16610"},
+    "submariner_16610lv":  {"label": "Rolex Submariner 16610LV (Kermit)"},
+    "submariner_116610ln": {"label": "Rolex Submariner 116610/LN"},
+    "submariner_116610lv": {"label": "Rolex Submariner 116610LV (Hulk)"},
+    "speedmaster_moonwatch": {"label": "Omega Speedmaster Professional (Moonwatch)"},
+}
+
+_RE_16610 = re.compile(r"(?<!\d)16610(?!\d)", re.I)
+_RE_16610_LV = re.compile(
+    r"(?<!\d)16610\s*[-/]?\s*LV\b|(?<!\d)16610\b.{0,48}\b(lv|kermit)\b|\bkermit\b.{0,48}(?<!\d)16610\b",
+    re.I)
+_RE_116610 = re.compile(r"(?<!\d)116610(?!\d)", re.I)
+_RE_116610_LV = re.compile(
+    r"(?<!\d)116610\s*[-/]?\s*LV\b|(?<!\d)116610\b.{0,56}\b(lv|hulk)\b|\bhulk\b.{0,56}(?<!\d)116610\b",
+    re.I)
+_RE_116610_LN = re.compile(r"(?<!\d)116610\s*[-/]?\s*LN\b", re.I)
+# Standard steel Moonwatch / Professional refs, with or without dots/spaces/dashes.
+_RE_SM_3570 = re.compile(r"(?<!\d)3570[\s.\-]*50(?:[\s.\-]*00)?(?!\d)")
+_RE_SM_3572 = re.compile(r"(?<!\d)3572[\s.\-]*50(?:[\s.\-]*00)?(?!\d)")
+_RE_SM_311 = re.compile(r"(?<!\d)311[\s.\-]*30[\s.\-]*42[\s.\-]*30[\s.\-]*01(?:[\s.\-]*\d{1,3})?(?!\d)")
+_RE_SM_310 = re.compile(r"(?<!\d)310[\s.\-]*30[\s.\-]*42[\s.\-]*50[\s.\-]*01(?:[\s.\-]*\d{1,3})?(?!\d)")
+_RE_SM_COMPACT = re.compile(r"(?<!\d)(?:3570(?:50(?:00)?)?|3572(?:50(?:00)?)?|31130423001\d{0,3}|31030425001\d{0,3})(?!\d)")
+_RE_SPEEDY = re.compile(r"\b(speedmaster|speedy)\b", re.I)
+_RE_MOON_HINT = re.compile(r"\b(moonwatch|moon[\s\-]*watch|professional|cal(?:ibre|\.)?\s*1861|cal(?:ibre|\.)?\s*3861)\b", re.I)
+_RE_MOON_SPEC = re.compile(r"\b(42\s*mm|42mm|1861|3861|hesalite)\b", re.I)
+_RE_MOON_EXCLUDE = re.compile(
+    r"\b(racing|reduced|broad\s*arrow|dark\s*side|dsotm|speedy\s*tuesday|"
+    r"mark\s*(ii|iii|2|3|40)|fois|first\s+omega\s+in\s+space|snoopy|"
+    r"alaska(?:\s+project)?|tintin|tin[\s\-]*tin|two[\s\-]*tone|everose|sedna|"
+    r"canopus|moonshine|platinum|yellow\s+gold|white\s+gold)\b|"
+    r"(?<!\d)(?:105|145|st105|st145)[\s.\-]*0?\d{2,3}|(?<!\d)1957\b|'\s?57\b",
+    re.I)
+
+
+def _hay(title, body=""):
+    return f"{title or ''} {re.sub('<[^>]+>', ' ', body or '')}"
+
+
+def match_price_models(title, body=""):
+    """Return price-model ids this listing belongs to (possibly empty). Pure; no I/O."""
+    text = _hay(title, body)
+    compact = re.sub(r"[^a-z0-9]+", "", text.lower())
+    found = []
+
+    if _RE_116610.search(text) or re.search(r"(?<!\d)116610(?!\d)", compact):
+        has_lv = bool(_RE_116610_LV.search(text) or re.search(r"(?<!\d)116610lv(?!\d)", compact))
+        has_ln = bool(_RE_116610_LN.search(text) or re.search(r"(?<!\d)116610ln(?!\d)", compact))
+        if has_lv and has_ln:
+            pass  # combo listing — don't pollute either bucket
+        elif has_lv:
+            found.append("submariner_116610lv")
+        else:
+            found.append("submariner_116610ln")  # bare 116610 counts as the LN/black bezel
+
+    if _RE_16610.search(text) or re.search(r"(?<!\d)16610(?!\d)", compact):
+        # Digit boundaries already stop 116610 from matching 16610.
+        if _RE_16610_LV.search(text) or re.search(r"(?<!\d)16610lv(?!\d)", compact):
+            found.append("submariner_16610lv")
+        else:
+            found.append("submariner_16610")
+
+    sm_ref = (
+        _RE_SM_3570.search(text) or _RE_SM_3572.search(text)
+        or _RE_SM_311.search(text) or _RE_SM_310.search(text)
+        or _RE_SM_COMPACT.search(compact)
+    )
+    if sm_ref:
+        found.append("speedmaster_moonwatch")
+    elif _RE_SPEEDY.search(text) and _RE_MOON_HINT.search(text) and _RE_MOON_SPEC.search(text) \
+            and not _RE_MOON_EXCLUDE.search(text):
+        found.append("speedmaster_moonwatch")
+
+    return found
+
+
+def _norm_post_id(pid):
+    pid = str(pid or "").strip()
+    if pid.startswith("t3_"):
+        return pid
+    if re.fullmatch(r"[a-z0-9]+", pid, re.I):
+        return "t3_" + pid
+    return pid
+
+
+def save_comp(post_id, model, price, created_utc, title, source="live"):
+    if not post_id or model not in PRICE_MODELS or not price:
+        return False
+    with db() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO price_comps (post_id,model,price,created_utc,title,source,ts) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (_norm_post_id(post_id), model, float(price), float(created_utc or 0),
+             (title or "")[:300], source, time.time()))
+        return cur.rowcount > 0
+
+
+def robust_market_price(vals, min_n=None):
+    """Median after dropping asks outside 0.5x–2.0x of the raw median. None if too few samples."""
+    min_n = COMP_MIN_SAMPLES if min_n is None else min_n
+    vals = [float(v) for v in vals if v is not None]
+    if len(vals) < min_n:
+        return None
+    raw = _median(vals)
+    trimmed = [v for v in vals if 0.5 * raw <= v <= 2.0 * raw]
+    use = trimmed if len(trimmed) >= 3 else vals
+    return {
+        "median": round(_median(use)),
+        "n": len(use),
+        "n_raw": len(vals),
+        "trimmed": len(vals) - len(use),
+        "min": round(min(use)),
+        "max": round(max(use)),
+    }
+
+
+def market_price(model, now=None, lookback_days=None):
+    """90-day robust median for a price-check model, or None if the sample is too small."""
+    if model not in PRICE_MODELS:
+        return None
+    lookback_days = COMP_LOOKBACK_DAYS if lookback_days is None else lookback_days
+    now = time.time() if now is None else now
+    since = now - lookback_days * 86400
+    with db() as c:
+        rows = c.execute(
+            "SELECT price, created_utc FROM price_comps WHERE model=? AND created_utc>=?",
+            (model, since)).fetchall()
+    stats = robust_market_price([r["price"] for r in rows])
+    if not stats:
+        return None
+    times = [r["created_utc"] for r in rows]
+    stats["model"] = model
+    stats["label"] = PRICE_MODELS[model]["label"]
+    stats["since"] = min(times) if times else since
+    stats["until"] = max(times) if times else now
+    return stats
+
+
+def _month_points(model, since_ts):
+    with db() as c:
+        rows = c.execute(
+            "SELECT price, created_utc FROM price_comps WHERE model=? AND created_utc>=? "
+            "ORDER BY created_utc", (model, since_ts)).fetchall()
+    buckets = {}
+    for r in rows:
+        label = time.strftime("%Y-%m", time.gmtime(int(r["created_utc"] or 0)))
+        buckets.setdefault(label, []).append(r["price"])
+    return [{"month": lbl, "count": len(v), "median": round(_median(v)),
+             "min": round(min(v)), "max": round(max(v))}
+            for lbl, v in sorted(buckets.items())], sum(len(v) for v in buckets.values())
+
+
+def models_for_watch(watch):
+    """Map a user-defined watch to related price-check models. Never returns a
+    combined 'all Rolex' or 'all Omega' model — brand-wide terms only select
+    the configured references, each scored separately."""
+    hay = (" ".join(watch.get("terms") or []) + " " + (watch.get("label") or "")).lower()
+    out = []
+    if any(s in hay for s in ("116610lv", "116610 lv", "hulk")):
+        out.append("submariner_116610lv")
+    elif "116610" in hay:
+        out.append("submariner_116610ln")
+        if "lv" in hay or "hulk" in hay:
+            out.append("submariner_116610lv")
+    if "16610lv" in hay or "kermit" in hay:
+        out.append("submariner_16610lv")
+    elif re.search(r"(?<!\d)16610(?!\d)", hay.replace(" ", "")):
+        out.append("submariner_16610")
+    if any(s in hay for s in ("speedmaster", "moonwatch", "omega")):
+        out.append("speedmaster_moonwatch")
+    # Brand-only Rolex / Submariner with no specific ref: show every Sub model, separately.
+    if not out and any(s in hay for s in ("rolex", "submariner")):
+        out.extend(["submariner_16610", "submariner_16610lv",
+                    "submariner_116610ln", "submariner_116610lv"])
+    # Dedupe, keep order
+    seen = set()
+    uniq = []
+    for m in out:
+        if m not in seen and m in PRICE_MODELS:
+            seen.add(m); uniq.append(m)
+    return uniq
 
 
 def price_series(watch, force=False):
-    terms = watch["terms"]
-    tl = [t.lower() for t in terms]
-    exclude = [x.lower() for x in watch.get("exclude", [])]
-    key = "||".join(sorted(tl)) + "##" + "|".join(sorted(exclude))
-    with db() as c:
-        row = c.execute("SELECT ts, json FROM price_cache WHERE k=?", (key,)).fetchone()
-    prev = json.loads(row["json"]) if row else None
-    if prev and not force and (time.time() - row["ts"]) < PRICE_CACHE_TTL:
-        prev["cached"] = True
-        return prev
-
-    # Query pullpush on the wordy (non-numeric) terms for a broad-but-relevant net, then
-    # client-filter on ALL terms by substring so reference variants (116610 -> 116610LN) match.
-    # Walk backward in time one page (100) at a time; a few pages keeps us under rate limits.
-    alpha = [t for t in terms if not any(c.isdigit() for c in t)]
-    q = " ".join(alpha or terms)
-    since_ts = calendar.timegm(time.strptime(PRICE_SINCE, "%Y-%m-%d"))
-    before = int(time.time())
-    raw, scanned, truncated = [], 0, False
-    for _ in range(PRICE_MAX_PAGES):
-        data, ok = fetch_page(q, since_ts, before)
-        if not ok:
-            truncated = True; break
-        if not data:
-            break
-        scanned += len(data)
-        raw.extend(data)
-        oldest = min(int(p.get("created_utc", before)) for p in data)
-        if len(data) < 100 or oldest <= since_ts:
-            break
-        before = oldest - 1
-        time.sleep(1.5)
-
-    buckets = {}
-    for p in raw:
-        title = html.unescape(p.get("title", "") or "")
-        body = html.unescape(p.get("selftext", "") or "")
-        if not SELL_RE.search(title):
-            continue
-        hay = (title + " " + body).lower()
-        if not all(t in hay for t in tl) or any(x in hay for x in exclude):
-            continue
-        pr = listing_price(title, body, p.get("link_flair_text"))
-        if not pr:
-            continue
-        label = time.strftime("%Y-%m", time.gmtime(int(p.get("created_utc", 0))))
-        buckets.setdefault(label, []).append(pr)
-
-    points = [{"month": lbl, "count": len(v), "median": round(_median(v)),
-               "min": round(min(v)), "max": round(max(v))}
-              for lbl, v in sorted(buckets.items())]
-    total = sum(len(v) for v in buckets.values())
-    # A single "market median" for deal-scoring: median over the most recent ≤3 months'
-    # monthly medians, so a one-off spike month doesn't skew the bargain threshold.
-    recent = [p["median"] for p in points[-3:]]
-    market_median = round(_median(recent)) if recent else None
-
-    result = {
-        "label": watch["label"], "terms": terms, "since": PRICE_SINCE,
-        "source": "r/WatchExchange price-range flair (midpoint), via pullpush.io",
-        "note": "Asking prices from listings — not verified sold prices.",
-        "points": points, "listings": total, "scanned": scanned, "truncated": truncated,
-        "market_median": market_median,
-        "generated": time.time(), "cached": False, "stale": False,
+    # Built from stored comps (Arctic Shift backfill + live polls). No pullpush.
+    models = models_for_watch(watch)
+    since_ts = time.time() - COMP_BACKFILL_DAYS * 86400
+    since_lbl = time.strftime("%Y-%m-%d", time.gmtime(since_ts))
+    model_blocks = []
+    for mid in models:
+        pts, total = _month_points(mid, since_ts)
+        stats = market_price(mid)
+        model_blocks.append({
+            "id": mid,
+            "label": PRICE_MODELS[mid]["label"],
+            "points": pts,
+            "listings": total,
+            "market_median": stats["median"] if stats else None,
+            "sample_n": stats["n"] if stats else 0,
+            "lookback_days": COMP_LOOKBACK_DAYS,
+        })
+    # The dashboard chart reads top-level points/listings. If exactly one model
+    # maps, surface that series; if several, leave points empty and send `models`
+    # so the UI can render each reference separately (never a blended Rolex median).
+    one = model_blocks[0] if len(model_blocks) == 1 else None
+    note = ("Asking prices from r/Watchexchange — not verified sold prices. "
+            "90-day median used for deal scoring, after dropping 0.5x–2.0x outliers, "
+            f"requires {COMP_MIN_SAMPLES}+ samples.")
+    if not models:
+        note = ("No price-check model is tied to this watch. Brand-wide terms "
+                "(e.g. Tudor, Vintage) are not used as market medians. "
+                "Configured models: 16610, 116610/LN, 116610LV, Speedmaster Professional.")
+    return {
+        "label": watch.get("label"),
+        "terms": watch.get("terms"),
+        "since": since_lbl,
+        "source": "r/Watchexchange asking prices via Arctic Shift + live polls",
+        "note": note,
+        "points": (one["points"] if one else []),
+        "listings": (one["listings"] if one else sum(m["listings"] for m in model_blocks)),
+        "market_median": (one["market_median"] if one else None),
+        "sample_n": (one["sample_n"] if one else None),
+        "models": model_blocks,
+        "generated": time.time(),
+        "cached": False,
+        "stale": False,
+        "truncated": False,
     }
-    if points:
+
+
+def arctic_search(title_q, after_ts, before_ts):
+    """One date-windowed Arctic Shift page. Returns (posts, ok). Logs failures."""
+    after_iso = datetime.fromtimestamp(after_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    before_iso = datetime.fromtimestamp(before_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    params = {
+        "subreddit": SUBREDDIT,
+        "title": title_q,
+        "after": after_iso,
+        "before": before_iso,
+        "limit": 100,
+        "sort": "desc",
+    }
+    window = f"{after_iso}..{before_iso}"
+    for attempt in range(5):
+        try:
+            r = requests.get(ARCTIC_SHIFT_API, headers={"User-Agent": USER_AGENT},
+                             params=params, timeout=45)
+        except Exception as e:
+            log.warning("Arctic Shift error title=%r window=%s attempt=%d: %s",
+                        title_q, window, attempt + 1, e)
+            time.sleep(3 * (attempt + 1) + random.random())
+            continue
+        if r.status_code == 200:
+            try:
+                data = r.json().get("data") or []
+            except Exception as e:
+                log.warning("Arctic Shift bad JSON title=%r window=%s: %s", title_q, window, e)
+                return [], False
+            if not isinstance(data, list):
+                log.warning("Arctic Shift unexpected payload title=%r window=%s", title_q, window)
+                return [], False
+            return data, True
+        if r.status_code in (422, 429, 500, 502, 503):
+            log.warning("Arctic Shift HTTP %s title=%r window=%s attempt=%d body=%s",
+                        r.status_code, title_q, window, attempt + 1, (r.text or "")[:180])
+            time.sleep(4 * (attempt + 1) + random.random() * 2)
+            continue
+        log.warning("Arctic Shift HTTP %s title=%r window=%s body=%s",
+                    r.status_code, title_q, window, (r.text or "")[:180])
+        return [], False
+    log.warning("Arctic Shift gave up title=%r window=%s after retries", title_q, window)
+    return [], False
+
+
+def _iter_month_windows(since_ts, until_ts, days=7):
+    # Short date windows (default 7 days). Arctic Shift often times out on a
+    # full month of title search in a busy subreddit.
+    cur = since_ts
+    while cur < until_ts:
+        nxt = min(cur + days * 86400, until_ts)
+        if nxt > cur:
+            yield cur, nxt
+        cur = nxt
+
+
+_backfill_lock = threading.Lock()
+
+
+def backfill_comps(force=False):
+    """Pull ~12 months of asking prices for the price-check models from Arctic Shift."""
+    with _backfill_lock:
+        init_db()
+        now = time.time()
+        with db() as c:
+            row = c.execute("SELECT ts, json FROM price_cache WHERE k=?", (COMP_BACKFILL_META,)).fetchone()
+        meta = json.loads(row["json"]) if row else {}
+        last_ok = float((row["ts"] if row else 0) or 0)
+        # Skip a repeat crawl if we already completed a pass recently, even when
+        # some Arctic Shift windows timed out (failed_windows > 0, meta.ok False).
+        if not force and last_ok and (now - last_ok) < 12 * 3600:
+            log.info("Comp backfill skipped (last run %.1f h ago, failed_windows=%s).",
+                     (now - last_ok) / 3600, meta.get("failed_windows"))
+            return meta
+        if not force and meta.get("until"):
+            since_ts = max(now - COMP_BACKFILL_DAYS * 86400, float(meta["until"]) - 2 * 86400)
+        else:
+            since_ts = now - COMP_BACKFILL_DAYS * 86400
+        queries = ("16610", "116610", "speedmaster")
+        scanned = saved = failed = 0
+        for q in queries:
+            for after_ts, before_ts in _iter_month_windows(since_ts, now):
+                cursor = before_ts
+                pages = 0
+                while cursor > after_ts and pages < 8:
+                    pages += 1
+                    data, ok = arctic_search(q, after_ts, cursor)
+                    if not ok:
+                        failed += 1
+                        break
+                    if not data:
+                        break
+                    scanned += len(data)
+                    log.info("Arctic Shift ok title=%r window=%s n=%d", q,
+                             datetime.fromtimestamp(after_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                             + ".." + datetime.fromtimestamp(cursor, tz=timezone.utc).strftime("%Y-%m-%d"),
+                             len(data))
+                    oldest = cursor
+                    for p in data:
+                        created = float(p.get("created_utc") or 0)
+                        if created and created < oldest:
+                            oldest = created
+                        title = html.unescape(p.get("title") or "")
+                        body = html.unescape(p.get("selftext") or "")
+                        if not SELL_RE.search(title):
+                            continue
+                        models = match_price_models(title, body)
+                        if not models:
+                            continue
+                        pr = listing_price(title, body, p.get("link_flair_text"))
+                        if not pr:
+                            continue
+                        pid = p.get("id") or ""
+                        for mid in models:
+                            if save_comp(pid, mid, pr, created, title, source="arctic_shift"):
+                                saved += 1
+                    time.sleep(1.8 + random.random() * 0.8)
+                    if len(data) < 100 or oldest <= after_ts:
+                        break
+                    cursor = oldest - 1
+        finished = time.time()
+        result = {"ok": failed == 0, "scanned": scanned, "saved": saved,
+                  "failed_windows": failed, "until": finished, "since": since_ts,
+                  "started": now}
         with db() as c:
             c.execute("INSERT OR REPLACE INTO price_cache (k, ts, json) VALUES (?,?,?)",
-                      (key, time.time(), json.dumps(result)))
+                      (COMP_BACKFILL_META, finished, json.dumps(result)))
+        log.info("Comp backfill finished: scanned=%d saved=%d failed_windows=%d",
+                 scanned, saved, failed)
         return result
 
-    # No usable data this run. Prefer a previously-fetched series over an empty
-    # "rate-limited" screen, and don't let a transient 429 poison the cache for 12h —
-    # only cache an empty answer when the archive actually responded (not truncated).
-    if prev and prev.get("points"):
-        prev["cached"] = True
-        prev["stale"] = True
-        return prev
-    if not truncated:
-        with db() as c:
-            c.execute("INSERT OR REPLACE INTO price_cache (k, ts, json) VALUES (?,?,?)",
-                      (key, time.time(), json.dumps(result)))
-    return result
 
-
-def _watch_key(watch):
-    tl = [t.lower() for t in watch["terms"]]
-    exclude = [x.lower() for x in watch.get("exclude", [])]
-    return "||".join(sorted(tl)) + "##" + "|".join(sorted(exclude))
-
-
-def cached_market_median(watch):
-    # The model's market median from the price cache ONLY — never triggers a fetch, so the
-    # poll loop stays fast and never hits pullpush. Returns None until the chart is warmed
-    # (open the $ chart once, or add_watch warms it in the background).
-    with db() as c:
-        row = c.execute("SELECT json FROM price_cache WHERE k=?", (_watch_key(watch),)).fetchone()
-    if not row:
-        return None
+def _safe_backfill():
     try:
-        return json.loads(row["json"]).get("market_median")
-    except Exception:
-        return None
+        backfill_comps()
+    except Exception as e:
+        log.warning("Comp backfill failed: %s", e)
 
 
 # ----------------------------------------------------------------------------- discord
-def send_discord(entry, reasons, kind, est=None, market_median=None, deal_pct=0.0):
+def send_discord(entry, reasons, kind, est=None, market_median=None, deal_pct=0.0,
+                 sample_n=None, model_label=None):
     if not DISCORD_WEBHOOK_URL:
         log.error("No DISCORD_WEBHOOK_URL set — cannot send."); return False
     title = getattr(entry, "title", "(no title)")
@@ -379,8 +744,17 @@ def send_discord(entry, reasons, kind, est=None, market_median=None, deal_pct=0.
               {"name": "Author", "value": f"u/{author_of(entry)}", "inline": True}]
     if price: fields.append({"name": "Price", "value": price, "inline": True})
     elif est: fields.append({"name": "Est. asking", "value": f"~${est:,.0f}", "inline": True})
+    if model_label:
+        fields.append({"name": "Model", "value": model_label, "inline": True})
     if market_median:
-        fields.append({"name": "Market median", "value": f"${market_median:,.0f}", "inline": True})
+        med = f"${market_median:,.0f}"
+        if sample_n:
+            med += f" (n={sample_n})"
+        fields.append({"name": "Market median", "value": med, "inline": True})
+        if est is not None and deal_pct is not None:
+            vs = (f"{abs(deal_pct):.0f}% under" if deal_pct >= 0
+                  else f"{abs(deal_pct):.0f}% over")
+            fields.append({"name": "vs median", "value": vs, "inline": True})
     embed = {"title": title[:250], "url": getattr(entry, "link", ""), "color": COLOR[kind],
              "fields": fields,
              "timestamp": datetime.fromtimestamp(time_of(entry), tz=timezone.utc).isoformat(),
@@ -397,7 +771,7 @@ def send_discord(entry, reasons, kind, est=None, market_median=None, deal_pct=0.
     return False
 
 
-def record_alert(entry, reasons, kind, est=None, market_median=None, deal_pct=0.0):
+def record_alert(entry, reasons, kind, est=None, market_median=None, deal_pct=0.0, sample_n=None, model_label=None):
     with db() as c:
         c.execute("INSERT INTO alerts (post_id,title,link,author,price,reason,kind,ts,"
                   "price_val,market_median,deal_pct) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -405,22 +779,247 @@ def record_alert(entry, reasons, kind, est=None, market_median=None, deal_pct=0.
                    getattr(entry, "title", ""), getattr(entry, "link", ""),
                    author_of(entry), price_of(getattr(entry, "title", "")) or price_of(body_of(entry)),
                    " · ".join(reasons), kind, time_of(entry),
-                   est, market_median, (round(deal_pct, 1) if deal_pct else None)))
+                   est, market_median, (None if market_median is None else round(deal_pct, 1))))
         c.execute("DELETE FROM alerts WHERE id NOT IN (SELECT id FROM alerts ORDER BY ts DESC LIMIT 200)")
+
+
+# ----------------------------------------------------------------------------- old.reddit fetcher
+# Reddit shut down all public RSS feeds on 2026-11-13. We now read logged-in old.reddit
+# HTML listings through Playwright (its request client, falling back to a real headless
+# Chromium page) and map each post into an RSS-entry-shaped object, so everything below
+# (matching, Discord, DB, price history) is unchanged.
+REDDIT_COOKIE_FILE = os.environ.get("REDDIT_COOKIE_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".reddit_cookie"))
+BROWSER_UA = os.environ.get("BROWSER_USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+COOKIE_ALERT_FILE = os.path.join(os.path.dirname(DB_PATH) or ".", ".cookie_alert_ts")
+COOKIE_ALERT_EVERY = 12 * 3600
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pw-browsers"))
+
+_THING_SPLIT = re.compile(r'<div class=" thing ')
+_ATTR_RE = re.compile(r'\s(data-[a-z-]+)="([^"]*)"')
+_TITLE_A_RE = re.compile(r'<a class="title[^"]*"[^>]*>(.*?)</a>', re.S)
+_FLAIR_RE = re.compile(r'<span class="linkflairlabel[^"]*"[^>]*?title="([^"]*)"')
+_THUMB_RE = re.compile(r'<a class="thumbnail[^"]*"[^>]*>\s*<img src="([^"]+)"')
+_BLOCK_MARKERS = ("blocked by network security", "<title>Blocked</title>", "whoa there, pardner")
+
+
+class _Content:
+    def __init__(self, value): self.value = value
+
+
+class OldRedditEntry:
+    """Quacks like the feedparser entry the rest of the app was written against."""
+    def __init__(self, pid, title, permalink, author, ts, flair, thumb):
+        self.id = pid
+        self.title = title
+        self.link = "https://www.reddit.com" + permalink
+        self.author = "/u/" + author
+        self.published_parsed = time.localtime(ts)        # time.mktime() round-trips exactly
+        self.tags = [{"term": flair}] if flair else []
+        self._thumb = thumb
+        self._body = None
+
+    @property
+    def content(self):
+        if self._body is None:
+            self._body = _lazy_body(self)
+        return [_Content(self._body)]
+
+
+def _read_cookie():
+    try:
+        with open(REDDIT_COOKIE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _is_blocked(status, text, url=""):
+    if status in (401, 403) or "/login" in (url or ""):
+        return True
+    t = (text or "")[:20000]
+    return any(m in t for m in _BLOCK_MARKERS)
+
+
+def _pw_get(urls):
+    """Fetch old.reddit pages with the session cookie. Returns [(status, html, final_url)]."""
+    from playwright.sync_api import sync_playwright
+    ck = _read_cookie()
+    if not ck:
+        return [(0, "", "no-cookie")] * len(urls)
+    out = []
+    with sync_playwright() as p:
+        rc = p.request.new_context(user_agent=BROWSER_UA, extra_http_headers={
+            "Cookie": "reddit_session=" + ck, "Accept-Language": "en-US,en;q=0.9"})
+        try:
+            for i, u in enumerate(urls):
+                if i: time.sleep(random.uniform(2, 4))
+                try:
+                    r = rc.get(u, timeout=30000)
+                    out.append((r.status, r.text(), r.url))
+                except Exception as e:
+                    out.append((0, "", f"error: {e}"))
+        finally:
+            rc.dispose()
+        # Fallback: a real headless Chromium page, only if the light client was refused.
+        bad = [i for i, (s, t, fu) in enumerate(out) if _is_blocked(s, t, fu)]
+        if bad:
+            b = p.chromium.launch(headless=True, args=["--disable-dev-shm-usage", "--disable-gpu"])
+            try:
+                ctx = b.new_context(user_agent=BROWSER_UA, locale="en-US")
+                ctx.add_cookies([{"name": "reddit_session", "value": ck, "domain": ".reddit.com",
+                                  "path": "/", "secure": True, "httpOnly": True}])
+                pg = ctx.new_page()
+                for i in bad:
+                    try:
+                        r = pg.goto(urls[i], wait_until="domcontentloaded", timeout=45000)
+                        out[i] = ((r.status if r else 0), pg.content(), pg.url)
+                    except Exception as e:
+                        out[i] = (0, "", f"error: {e}")
+            finally:
+                b.close()
+    return out
+
+
+def _cookie_problem(detail):
+    msg = f"Reddit refused the logged-in fetch ({detail}) — the reddit_session cookie probably expired."
+    log.error(msg)
+    _state["fetch_error"] = msg
+    try:
+        last = float(open(COOKIE_ALERT_FILE).read().strip())
+    except Exception:
+        last = 0.0
+    if time.time() - last < COOKIE_ALERT_EVERY or not DISCORD_WEBHOOK_URL:
+        return
+    try:
+        requests.post(DISCORD_WEBHOOK_URL, json={"content":
+            "⚠️ WatchExchange Tracker: Reddit is refusing the logged-in fetch "
+            f"({detail}). Your Reddit cookie probably expired — log in to Reddit again and "
+            "replace /home/ubuntu/watchexchange-tracker/.reddit_cookie. (Max one warning per 12h.)"},
+            timeout=15)
+        with open(COOKIE_ALERT_FILE, "w") as f:
+            f.write(str(time.time()))
+    except Exception as e:
+        log.warning("Cookie-expiry alert failed: %s", e)
+
+
+def parse_listing(html_text, subreddit=None):
+    entries = []
+    for chunk in _THING_SPLIT.split(html_text)[1:]:
+        head = chunk[:chunk.find(">")]
+        cls = head[:head.find('"')]
+        if "promoted" in cls or " link" not in " " + cls:
+            continue
+        a = dict(_ATTR_RE.findall(" " + head))
+        if a.get("data-promoted") == "true":
+            continue
+        if subreddit and a.get("data-subreddit", "").lower() != subreddit.lower():
+            continue
+        m = _TITLE_A_RE.search(chunk)
+        pid, perma = a.get("data-fullname"), a.get("data-permalink")
+        if not (m and pid and perma):
+            continue
+        title = html.unescape(re.sub("<[^>]+>", "", m.group(1))).strip()
+        try: ts = int(a.get("data-timestamp", "0")) / 1000.0
+        except ValueError: ts = time.time()
+        fm = _FLAIR_RE.search(chunk)
+        tm = _THUMB_RE.search(chunk)
+        thumb = tm.group(1) if tm else None
+        if thumb and thumb.startswith("//"): thumb = "https:" + thumb
+        entries.append(OldRedditEntry(pid, title, perma, a.get("data-author", "[unknown]"), ts,
+                                      html.unescape(fm.group(1)) if fm else None, thumb))
+    return entries
+
+
+def fetch_listing(url, subreddit=None, critical=True):
+    # critical=True is for r/<sub>/new/: a 401/403/login wall means the cookie
+    # may have expired, and the cycle is a poll failure.
+    # critical=False is for followed-user pages: a 403 usually means the account
+    # is suspended or deleted. Log, skip that user, and never fire the cookie
+    # alert or count the cycle as a failure.
+    try:
+        (status, text, final), = _pw_get([url])
+    except Exception as e:
+        log.warning("Fetch failed %s: %s", url, e)
+        if critical:
+            _state["fetch_error"] = f"Fetch failed: {e}"
+        return []
+    if status == 429:
+        log.warning("Rate-limited (429), skipping this cycle: %s", url); return []
+    if _is_blocked(status, text, final):
+        if critical:
+            _cookie_problem(f"HTTP {status} on {url}")
+        else:
+            log.warning("Skipping %s (HTTP %s) — not treating as a cookie expiry.", url, status)
+        return []
+    if status != 200:
+        log.warning("Listing %s -> HTTP %s %s", url, status, final if status == 0 else "")
+        if critical:
+            _state["fetch_error"] = f"Listing HTTP {status}"
+        return []
+    entries = parse_listing(text, subreddit)
+    if not entries:
+        if critical:
+            log.warning("Listing %s returned 200 but 0 posts parsed (layout change?)", url)
+            _state["fetch_error"] = "0 posts parsed"
+        else:
+            log.info("No matching posts on %s", url)
+    else:
+        log.info("Fetched %d posts from %s", len(entries), url)
+    return entries
+
+
+_POST_MD_RE = re.compile(r'<div class="usertext-body[^"]*"[^>]*><div class="md">(.*?)</div>\s*</div>', re.S)
+
+
+def _post_selftext(page_html):
+    # Only look inside the post's own expando (before the comment area), never comments.
+    i = page_html.find('<div class="expando ')
+    if i < 0:
+        return ""
+    j = page_html.find('commentarea', i)
+    m = _POST_MD_RE.search(page_html[i:(j if j > 0 else len(page_html))])
+    return m.group(1) if m else ""
+
+
+def _lazy_body(entry):
+    # Post bodies aren't in the listing. Fetch one only when it could matter: a fresh,
+    # unseen sell post whose title already mentions a tracked term, or a followed author.
+    # Everything else is matched on its title alone (keeps Reddit requests minimal).
+    thumb = f'<img src="{entry._thumb}">' if entry._thumb else ""
+    if _state.get("priming"):
+        return thumb
+    title = (entry.title or "").lower()
+    if REQUIRE_TAGS and not any(t in tags_of(entry.title) for t in REQUIRE_TAGS):
+        return thumb
+    terms = {t.lower() for w in load_watches() for t in w["terms"]}
+    users = {u.lower() for u in load_users()}
+    price_hit = bool(match_price_models(entry.title or "", ""))
+    if not (any(t in title for t in terms) or author_of(entry).lower() in users or price_hit):
+        return thumb
+    url = entry.link.replace("https://www.reddit.com", "https://old.reddit.com")
+    try:
+        time.sleep(random.uniform(1.5, 3))
+        (status, text, final), = _pw_get([url])
+    except Exception as e:
+        log.warning("Body fetch failed %s: %s", url, e); return thumb
+    if status != 200 or _is_blocked(status, text, final):
+        log.warning("Body fetch %s -> HTTP %s", url, status); return thumb
+    log.info("Fetched body for: %s", entry.title[:70])
+    return thumb + _post_selftext(text)
 
 
 # ----------------------------------------------------------------------------- poll cycle
 def iter_entries(users, scan_users=True):
     # /new catches everything fresh — including followed users, whose posts show up here
     # too and get matched by author in scan_once. This is the fast path every cycle.
-    yield from fetch_feed(f"https://www.reddit.com/r/{SUBREDDIT}/new/.rss?limit=50")
+    yield from fetch_listing(f"https://old.reddit.com/r/{SUBREDDIT}/new/", critical=True)
     if SCAN_USER_FEEDS and scan_users:
         sub = SUBREDDIT.lower()
         for u in users:
             time.sleep(1)
-            for e in fetch_feed(f"https://www.reddit.com/user/{u}/submitted/.rss?limit=25"):
-                if f"/r/{sub}/" in getattr(e, "link", "").lower():
-                    yield e
+            for e in fetch_listing(f"https://old.reddit.com/user/{u}/submitted/",
+                                      subreddit=sub, critical=False):
+                yield e
 
 
 def seen(c, pid): return c.execute("SELECT 1 FROM seen WHERE id=?", (pid,)).fetchone() is not None
@@ -454,53 +1053,120 @@ def scan_once(suppress=False):
         # (Keep matches with no price estimate — better to over-alert than miss silently.)
         kept = [w for w in hits if not (w.get("max_price") and est and est > w["max_price"])]
 
-        # Deal score: compare est to the best (highest) market median among matched models,
-        # so a real bargain on ANY matched model still flags. Cached medians only — no fetch.
-        best_pct, best_med = 0.0, None
-        for w in kept:
-            med = cached_market_median(w)
-            if med and est and est < med:
-                pct = (med - est) / med * 100.0
-                if pct > best_pct:
-                    best_pct, best_med = pct, med
-        is_deal = best_pct >= DEAL_THRESHOLD_PCT
+        # Save asking-price comps for configured price-check models, even when the
+        # post does not match a user watch term (and during priming).
+        pmodels = match_price_models(title, body)
+        if est and pmodels and SELL_RE.search(title):
+            created = time_of(entry)
+            for mid in pmodels:
+                save_comp(pid, mid, est, created, title, source="live")
+
+        # Deal score comes only from price-check models — never from brand-wide watch terms.
+        best_pct, best_med, best_n, best_label = 0.0, None, None, None
+        for mid in pmodels:
+            stats = market_price(mid)
+            if not (stats and est):
+                continue
+            pct = (stats["median"] - est) / stats["median"] * 100.0
+            if best_med is None or pct > best_pct:
+                best_pct, best_med = pct, stats["median"]
+                best_n, best_label = stats["n"], stats["label"]
+        is_deal = best_med is not None and best_pct >= DEAL_THRESHOLD_PCT
 
         reasons = []
         if followed: reasons.append(f"👤 Followed user u/{author_of(entry)}")
         if kept: reasons.append("🎯 " + ", ".join(w["label"] for w in kept))
         if is_deal:
-            reasons.append(f"🔥 ~{round(best_pct)}% under median (${best_med:,.0f})")
+            reasons.append(f"🔥 ~{round(best_pct)}% under {best_label} median (${best_med:,.0f}, n={best_n})")
 
         if reasons:
             kind = "deal" if is_deal else ("both" if (followed and kept) else ("user" if followed else "watch"))
             if suppress:
                 log.info("[priming] would alert: %s", title[:70])
             else:
-                if send_discord(entry, reasons, kind, est, best_med, best_pct):
-                    record_alert(entry, reasons, kind, est, best_med, best_pct); sent += 1
+                if send_discord(entry, reasons, kind, est, best_med, best_pct, best_n, best_label):
+                    record_alert(entry, reasons, kind, est, best_med, best_pct, best_n, best_label); sent += 1
                     log.info("ALERT: %s", title[:70])
         with db() as c:
             c.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (pid, time.time()))
     return sent
 
 
+FAIL_WARN_AFTER = 5
+FAIL_EXIT_AFTER = 10
+FAIL_WARN_EVERY = 6 * 3600
+_FAIL_TS_FILE = os.path.join(os.path.dirname(DB_PATH) or ".", ".fail_alert_ts")
+_FAIL_FLAG_FILE = os.path.join(os.path.dirname(DB_PATH) or ".", ".fail_alerted")
+
+
+def _post_status(text):
+    if not DISCORD_WEBHOOK_URL: return False
+    try:
+        r = requests.post(DISCORD_WEBHOOK_URL, json={"content": text}, timeout=15)
+        return r.status_code in (200, 204)
+    except Exception as e:
+        log.warning("Status message to Discord failed: %s", type(e).__name__); return False
+
+
+def _record_poll_result(ok, err=None):
+    if ok:
+        if _state.get("fails"):
+            log.info("Polling recovered after %d failure(s).", _state["fails"])
+        _state["fails"] = 0
+        if os.path.exists(_FAIL_FLAG_FILE):
+            if _post_status("✅ WatchExchange tracker: polling recovered and is working again."):
+                try: os.remove(_FAIL_FLAG_FILE)
+                except OSError: pass
+        return
+    _state["fails"] = _state.get("fails", 0) + 1
+    n = _state["fails"]
+    short = re.sub(r"/api/webhooks/\S+", "<webhook>", str(err or "unknown error"))[:200]
+    log.warning("Poll failure %d in a row: %s", n, short)
+    if n >= FAIL_WARN_AFTER:
+        try: last = float(open(_FAIL_TS_FILE).read().strip())
+        except Exception: last = 0.0
+        if time.time() - last >= FAIL_WARN_EVERY:
+            if _post_status(f"⚠️ WatchExchange tracker: polling has failed {n} times in a row: {short}"):
+                try:
+                    with open(_FAIL_TS_FILE, "w") as f: f.write(str(time.time()))
+                    open(_FAIL_FLAG_FILE, "w").close()
+                except OSError: pass
+    if n >= FAIL_EXIT_AFTER:
+        log.error("%d consecutive poll failures — exiting worker so gunicorn restarts it cleanly.", n)
+        logging.shutdown()
+        os._exit(3)
+
+
 def poller():
     init_db()
+    threading.Thread(target=_safe_backfill, daemon=True).start()
     with db() as c:
         primed = c.execute("SELECT 1 FROM seen LIMIT 1").fetchone() is not None
     if not primed and not NOTIFY_ON_FIRST_RUN:
         log.info("First run: priming (no notifications)...")
+        _state["priming"] = True
         try: scan_once(suppress=True)
         except Exception as e: log.warning("Prime failed: %s", e)
+        _state["priming"] = False
         log.info("Primed.")
     while True:
         try:
-            n = scan_once()
-            _state["last_poll"] = time.time(); _state["last_error"] = None
+            # Stay in silent priming mode until a poll has actually recorded posts, so a
+            # failed first fetch can never turn into a burst of alerts for old listings.
+            with db() as c:
+                unprimed = c.execute("SELECT 1 FROM seen LIMIT 1").fetchone() is None
+            _state["fetch_error"] = None
+            _state["priming"] = unprimed and not NOTIFY_ON_FIRST_RUN
+            n = scan_once(suppress=_state["priming"])
+            _state["priming"] = False
+            _state["last_poll"] = time.time(); _state["last_error"] = _state.get("fetch_error")
             if n: log.info("Sent %d alert(s).", n)
+            _record_poll_result(not _state.get("fetch_error"), _state.get("fetch_error"))
         except Exception as e:
+            _state["priming"] = False
             _state["last_error"] = str(e); log.exception("Poll failed: %s", e)
-        time.sleep(POLL_INTERVAL)
+            _record_poll_result(False, f"{type(e).__name__}: {e}")
+        time.sleep(max(60, POLL_INTERVAL + random.uniform(-20, 40)))   # jitter
 
 
 # ----------------------------------------------------------------------------- flask
@@ -588,31 +1254,30 @@ def api_state():
 @app.route("/api/watches", methods=["POST"])
 @protected
 def add_watch():
-    d = request.get_json(force=True)
-    terms = d.get("terms") or [t for t in (d.get("query", "").split()) if t]
+    d = request.get_json(force=True) or {}
+    if d.get("terms"):
+        terms = [t for t in d["terms"] if t]
+        exclude = d.get("exclude") or []
+        try:
+            max_price = float(d["max_price"]) if d.get("max_price") not in (None, "") else None
+        except (TypeError, ValueError):
+            max_price = None
+    else:
+        parsed = parse_watch_query(d.get("query") or "")
+        terms = parsed["terms"]
+        exclude = d.get("exclude") or parsed["exclude"]
+        try:
+            max_price = float(d["max_price"]) if d.get("max_price") not in (None, "") else parsed["max_price"]
+        except (TypeError, ValueError):
+            max_price = parsed["max_price"]
     if not terms: return jsonify({"error": "Enter at least one term, e.g. 'submariner 16610'."}), 400
     label = (d.get("label") or " ".join(terms)).strip()
-    exclude = d.get("exclude") or []
-    try:
-        max_price = float(d["max_price"]) if d.get("max_price") not in (None, "") else None
-    except (TypeError, ValueError):
-        max_price = None
     with db() as c:
         cur = c.execute("INSERT INTO watches (label,terms,exclude,created,max_price) VALUES (?,?,?,?,?)",
                         (label, json.dumps(terms), json.dumps(exclude), time.time(), max_price))
         wid = cur.lastrowid
-    # Warm the price cache so deal-scoring has a market median without waiting for the
-    # user to open the chart. Best-effort, off the request thread.
-    watch = {"id": wid, "label": label, "terms": terms, "exclude": exclude, "max_price": max_price}
-    threading.Thread(target=lambda: _safe_warm(watch), daemon=True).start()
+    # Price-check medians live in price_comps (Arctic Shift + live polls), not per-watch cache.
     return jsonify({"ok": True})
-
-
-def _safe_warm(watch):
-    try:
-        price_series(watch)
-    except Exception as e:
-        log.warning("cache warm failed for %s: %s", watch.get("label"), e)
 
 
 @app.route("/api/watches/<int:wid>", methods=["DELETE"])
@@ -689,7 +1354,8 @@ def start_poller_once():
     log.info("Poller thread started (every %ss, r/%s).", POLL_INTERVAL, SUBREDDIT)
 
 
-start_poller_once()
+if os.environ.get("TRACKER_SKIP_POLLER") != "1":
+    start_poller_once()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

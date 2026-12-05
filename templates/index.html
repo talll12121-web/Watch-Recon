@@ -29,10 +29,13 @@
   .wrap{max-width:560px;margin:0 auto;padding:0 16px}
   a{color:var(--indigo-soft)}
 
-  header{position:sticky;top:0;z-index:10;background:linear-gradient(var(--bg) 72%, transparent);
+  header{position:sticky;top:0;z-index:10;
+    background:linear-gradient(rgba(12,13,17,.82) 55%, rgba(12,13,17,0));
+    backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);
     padding:calc(18px + env(safe-area-inset-top)) 0 14px}
   .brand{display:flex;align-items:center;gap:11px}
-  .titles h1{font-family:"Fraunces",serif;font-weight:900;font-size:22px;letter-spacing:-.01em;margin:0;line-height:1}
+  .titles h1{font-family:"Fraunces",serif;font-weight:900;font-size:22px;letter-spacing:-.02em;
+    font-optical-sizing:auto;margin:0;line-height:1}
   .titles .sub{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);margin-top:5px}
   .dot{width:7px;height:7px;border-radius:50%;background:var(--live);box-shadow:0 0 0 0 rgba(62,192,122,.55);animation:pulse 2.6s infinite}
   .dot.stale{background:var(--faint);animation:none}
@@ -45,11 +48,12 @@
     border-radius:8px;padding:6px 8px 6px 10px;font-size:13px}
   .chip .name{color:var(--ink)} .chip .ref{font-family:"Space Mono",monospace;font-size:12px;color:var(--gilt-soft)}
   .chip.user .at{font-family:"Space Mono",monospace;color:var(--indigo-soft);font-size:12px}
-  .chip .x{cursor:pointer;color:var(--faint);font-size:15px;line-height:1;padding:0 2px;border:0;background:none}
-  .chip .x:hover{color:var(--red)}
+  .chip .x{cursor:pointer;color:var(--faint);font-size:15px;line-height:1;padding:0 2px;border:0;background:none;
+    transition:transform .1s ease-out,color .15s}
+  .chip .x:hover{color:var(--red)} .chip .x:active{transform:scale(.82)}
   .chip .chart{cursor:pointer;color:var(--gilt-soft);font-family:"Space Mono",monospace;font-size:13px;
-    font-weight:700;line-height:1;padding:0 3px;border:0;background:none}
-  .chip .chart:hover{color:var(--gilt)}
+    font-weight:700;line-height:1;padding:0 3px;border:0;background:none;transition:transform .1s ease-out,color .15s}
+  .chip .chart:hover{color:var(--gilt)} .chip .chart:active{transform:scale(.82)}
   .chip .cap-tag{font-family:"Space Mono",monospace;font-size:11px;color:var(--gilt);
     background:rgba(212,175,55,.12);border:1px solid rgba(212,175,55,.35);border-radius:6px;padding:1px 5px}
   .empty{color:var(--faint);font-size:12.5px;margin:0 0 12px}
@@ -60,8 +64,10 @@
   input[type=text]:focus{outline:none;border-color:var(--gilt)}
   input::placeholder{color:var(--faint)}
   .btn{background:var(--panel-2);border:1px solid var(--line);color:var(--ink);font-family:inherit;
-    font-size:14px;font-weight:600;border-radius:9px;padding:10px 14px;cursor:pointer;white-space:nowrap}
+    font-size:14px;font-weight:600;border-radius:9px;padding:10px 14px;cursor:pointer;white-space:nowrap;
+    transition:transform .12s cubic-bezier(.2,.8,.2,1),border-color .15s,color .15s}
   .btn:hover{border-color:var(--gilt);color:var(--gilt-soft)}
+  .btn:active{transform:scale(.96)}
   .btn.ghost{font-weight:500;font-size:12.5px;padding:7px 11px}
   .hint{color:var(--muted);font-size:11.5px;margin:9px 0 0}
 
@@ -71,7 +77,8 @@
   .toast.err{color:var(--red)} .toast.ok{color:var(--live)}
 
   .feed-head{display:flex;align-items:baseline;justify-content:space-between;margin:26px 2px 12px}
-  .feed-head h2{font-family:"Fraunces",serif;font-weight:600;font-size:16px;margin:0}
+  .feed-head h2{font-family:"Fraunces",serif;font-weight:600;font-size:16px;letter-spacing:-.005em;
+    font-optical-sizing:auto;margin:0}
   .feed-head .count{font-family:"Space Mono",monospace;font-size:11px;color:var(--faint)}
 
   .alert{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:16px;
@@ -92,19 +99,31 @@
 
   footer{margin-top:22px;text-align:center;color:var(--faint);font-size:11.5px;line-height:1.7}
   footer .mono{font-family:"Space Mono",monospace}
-  @media (prefers-reduced-motion: reduce){.dot{animation:none}}
+  @media (prefers-reduced-motion: reduce){
+    .dot{animation:none}
+    #pm-sheet{transition:opacity .2s ease}
+  }
+  @media (prefers-reduced-transparency: reduce){
+    header{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+    #pm-sheet{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}
+  }
 
   .modal{position:fixed;inset:0;z-index:50;display:none;align-items:flex-end;justify-content:center;
     background:rgba(6,7,10,.66);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
   .modal.open{display:flex}
-  .sheet{width:100%;max-width:560px;background:var(--panel);border:1px solid var(--line);
-    border-radius:18px 18px 0 0;padding:18px 16px calc(20px + env(safe-area-inset-bottom));
-    max-height:88vh;overflow:auto}
-  @media(min-width:600px){.modal{align-items:center}.sheet{border-radius:18px}}
-  .sheet-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-  .sheet-head h3{font-family:"Fraunces",serif;font-weight:600;font-size:17px;margin:0}
-  .sheet-head .close{background:none;border:0;color:var(--muted);font-size:22px;line-height:1;cursor:pointer;padding:0 2px}
-  .sheet-head .close:hover{color:var(--ink)}
+  .sheet{width:100%;max-width:560px;background:rgba(21,23,31,.88);
+    backdrop-filter:blur(28px) saturate(180%);-webkit-backdrop-filter:blur(28px) saturate(180%);
+    border:1px solid var(--line);border-top:1px solid rgba(255,255,255,.08);
+    border-radius:18px 18px 0 0;padding:10px 16px calc(20px + env(safe-area-inset-bottom));
+    max-height:88vh;overflow:auto;box-shadow:0 -12px 48px rgba(0,0,0,.5)}
+  .sheet-grab{width:36px;height:5px;border-radius:3px;background:var(--line);margin:0 auto 12px;touch-action:none}
+  @media(min-width:600px){.modal{align-items:center}.sheet{border-radius:18px}.sheet-grab{display:none}}
+  .sheet-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;touch-action:none}
+  .sheet-head h3{font-family:"Fraunces",serif;font-weight:600;font-size:17px;letter-spacing:-.01em;
+    font-optical-sizing:auto;margin:0}
+  .sheet-head .close{background:none;border:0;color:var(--muted);font-size:22px;line-height:1;cursor:pointer;
+    padding:0 2px;transition:transform .1s ease-out,color .15s}
+  .sheet-head .close:hover{color:var(--ink)} .sheet-head .close:active{transform:scale(.85)}
   .sheet .cap{font-size:12px;color:var(--muted);margin:3px 0 14px}
   .chart-empty{color:var(--muted);font-size:13px;padding:26px 0;text-align:center}
   .legend{display:flex;gap:16px;font-size:11px;color:var(--muted);margin-top:10px;flex-wrap:wrap}
@@ -139,10 +158,10 @@
     <p class="eyebrow">Hunting — alerts on a match</p>
     <div id="watch-chips" class="chips"></div>
     <div class="addrow">
-      <input id="watch-input" type="text" placeholder="model or ref — e.g. submariner 16610 <9k" autocomplete="off">
+      <input id="watch-input" type="text" placeholder='model, phrase, or ref — e.g. "jump hour" <3k' autocomplete="off">
       <button class="btn" onclick="addWatch()">Add</button>
     </div>
-    <p class="hint">All words must appear in the post. Exclude with a minus (<span class="mono">submariner -date</span>); set a budget with <span class="mono">&lt;9000</span> or <span class="mono">&lt;9k</span> to only get pinged under that price.</p>
+    <p class="hint">All words must appear in the post. Put quotes around an exact phrase (<span class="mono">"jump hour"</span>). Exclude with a minus (<span class="mono">submariner -date</span> or <span class="mono">-"pvd coated"</span>); set a budget with <span class="mono">&lt;9000</span> or <span class="mono">&lt;9k</span> to only get pinged under that price.</p>
   </section>
 
   <!-- FOLLOWING -->
@@ -176,7 +195,8 @@
 </div>
 
 <div id="price-modal" class="modal" onclick="if(event.target===this)closePrices()">
-  <div class="sheet">
+  <div class="sheet" id="pm-sheet">
+    <div class="sheet-grab" id="pm-grab" aria-hidden="true"></div>
     <div class="sheet-head">
       <h3 id="pm-title">Price history</h3>
       <button class="close" title="close" onclick="closePrices()">×</button>
@@ -186,6 +206,14 @@
   </div>
 </div>
 
+<script type="module">
+// Apple-style springs for the price-history sheet (see the apple-design skill:
+// https://github.com/emilkowalski/skills/blob/main/skills/apple-design/SKILL.md).
+// A plain classic <script> below still needs these globally, since its inline
+// onclick="..." handlers look functions up on window, not in a module's scope.
+import { animate } from "https://cdn.jsdelivr.net/npm/motion@11.15.0/+esm";
+window.__animate = animate;
+</script>
 <script>
 const $ = s => document.querySelector(s);
 function toast(msg, kind=""){ const t=$("#toast"); t.textContent=msg; t.className="toast "+kind; if(msg) setTimeout(()=>{if(t.textContent===msg){t.textContent="";t.className="toast";}},4000); }
@@ -196,12 +224,32 @@ async function api(path, opts){ const r=await fetch(path,opts); if(!r.ok){ let e
 
 function parseWatch(raw){
   const terms=[], exclude=[]; let max_price=null;
-  raw.trim().split(/\s+/).forEach(w=>{
+  const s=(raw||"").trim();
+  const isQ=c=>c==='"'||c==='\u201c'||c==='\u201d';
+  let i=0;
+  while(i<s.length){
+    while(i<s.length && /\s/.test(s[i])) i++;
+    if(i>=s.length) break;
+    let negated=false;
+    if(s[i]==='-' && i+1<s.length && (isQ(s[i+1]) || !/\s/.test(s[i+1]))){ negated=true; i++; }
+    if(i<s.length && isQ(s[i])){
+      i++; let buf="";
+      while(i<s.length && !isQ(s[i])) buf+=s[i++];
+      if(i<s.length && isQ(s[i])) i++;
+      const token=buf.trim();
+      if(!token) continue;
+      if(negated) exclude.push(token); else terms.push(token);
+      continue;
+    }
+    const start=i;
+    while(i<s.length && !/\s/.test(s[i])) i++;
+    const w=s.slice(start,i);
+    if(!w) continue;
     const b=w.match(/^<\$?([\d,]+)k?$/i);
-    if(b){ let v=+b[1].replace(/,/g,""); if(/k$/i.test(w)) v*=1000; if(v>0) max_price=v; }
-    else if(w.startsWith("-")&&w.length>1) exclude.push(w.slice(1));
-    else if(w) terms.push(w);
-  });
+    if(!negated && b){ let v=+b[1].replace(/,/g,""); if(/k$/i.test(w)) v*=1000; if(v>0) max_price=v; }
+    else if(negated) exclude.push(w);
+    else terms.push(w);
+  }
   return {terms, exclude, max_price};
 }
 
@@ -215,10 +263,12 @@ async function loadState(){
     $("#webhook-warn").textContent = s.webhook_set ? "" : "⚠ no Discord webhook set on the server";
     // watches
     $("#watch-chips").innerHTML = s.watches.length ? s.watches.map(w=>{
-      const ref = w.terms.slice(1).join(" ");
-      const ex = w.exclude.length ? ` <span style="color:var(--faint)">−${esc(w.exclude.join(" "))}</span>`:"";
+      const fmt = t => /\s/.test(t) ? `"${t}"` : t;
+      const name = fmt(w.terms[0]||w.label);
+      const ref = w.terms.slice(1).map(fmt).join(" ");
+      const ex = w.exclude.length ? ` <span style="color:var(--faint)">−${esc(w.exclude.map(fmt).join(" "))}</span>`:"";
       const cap = w.max_price ? ` <span class="cap-tag" title="only alert under this price">≤$${Math.round(w.max_price).toLocaleString()}</span>`:"";
-      return `<span class="chip"><span class="name">${esc(w.terms[0]||w.label)}</span>${ref?`<span class="ref">${esc(ref)}</span>`:""}${ex}${cap}<button class="chart" title="price history" onclick="openPrices(${w.id})">$</button><button class="x" title="remove" onclick="delWatch(${w.id})">×</button></span>`;
+      return `<span class="chip"><span class="name">${esc(name)}</span>${ref?`<span class="ref">${esc(ref)}</span>`:""}${ex}${cap}<button class="chart" title="price history" onclick="openPrices(${w.id})">$</button><button class="x" title="remove" onclick="delWatch(${w.id})">×</button></span>`;
     }).join("") : `<p class="empty">No watches yet. Add a model or reference below to start hunting.</p>`;
     // users
     $("#user-chips").innerHTML = s.users.length ? s.users.map(u=>
@@ -265,24 +315,88 @@ const MONTHS=["","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","No
 function monLabel(m){ const [y,mo]=m.split("-"); return `${MONTHS[+mo]} '${y.slice(2)}`; }
 function fmtUsd(n){ return "$"+Math.round(n).toLocaleString(); }
 
+// ---- fluid bottom sheet: drag-to-dismiss with momentum (apple-design skill) ----
+function reducedMotion(){ return matchMedia("(prefers-reduced-motion: reduce)").matches; }
+function sheetEl(){ return $("#pm-sheet"); }
+function offscreenY(){ return window.innerHeight + 40; }   // always clears the viewport, any content height
+function currentSheetY(){
+  const m = /translateY\(([-\d.]+)px\)/.exec(sheetEl().style.transform);
+  return m ? parseFloat(m[1]) : 0;
+}
+function setSheetY(px){ sheetEl().style.transform = `translateY(${Math.max(px,-24)}px)`; }
+function rubberband(overshoot, dimension, constant=0.55){
+  return (overshoot*dimension*constant)/(dimension+constant*Math.abs(overshoot));
+}
+function animateSheetY(px, velocity, bounce, after){
+  const el = sheetEl();
+  if (reducedMotion() || !window.__animate){ setSheetY(px); after && after(); return; }
+  const anim = window.__animate(el, { y: px }, { type: "spring", bounce, duration: 0.4, velocity });
+  if (after) anim.then(after, () => {});   // the controls object is itself thenable, not .finished
+}
+
+(function initSheetDrag(){
+  let drag = null;
+  function onDown(e){
+    if (reducedMotion()) return;
+    sheetEl().setPointerCapture?.(e.pointerId);
+    drag = { id: e.pointerId, startClientY: e.clientY, startY: currentSheetY(),
+              hist: [{ t: performance.now(), y: currentSheetY() }] };
+    document.body.style.cursor = "grabbing";
+  }
+  function onMove(e){
+    if (!drag || e.pointerId !== drag.id) return;
+    let dy = drag.startY + (e.clientY - drag.startClientY);
+    if (dy < 0) dy = -rubberband(-dy, sheetEl().getBoundingClientRect().height || 1);   // resist past the top
+    setSheetY(dy);
+    drag.hist.push({ t: performance.now(), y: dy });
+    if (drag.hist.length > 6) drag.hist.shift();
+  }
+  function onUp(e){
+    if (!drag || e.pointerId !== drag.id) return;
+    const hist = drag.hist, first = hist[0], last = hist[hist.length-1];
+    const dt = Math.max((last.t - first.t) / 1000, 0.001);
+    const velocity = (last.y - first.y) / dt;             // px/s, positive = moving down
+    const endY = Math.max(0, last.y);
+    const h = sheetEl().getBoundingClientRect().height || 1;
+    drag = null;
+    document.body.style.cursor = "";
+    if (endY > h * 0.3 || velocity > 700){
+      animateSheetY(offscreenY(), velocity, 0, () => $("#price-modal").classList.remove("open"));
+    } else {
+      animateSheetY(0, velocity, 0.18);                    // settle back, slight bounce — gesture carried momentum
+    }
+  }
+  [$("#pm-grab"), document.querySelector("#pm-sheet .sheet-head")].forEach(z => {
+    if (!z) return;
+    z.style.cursor = "grab";
+    z.addEventListener("pointerdown", onDown);
+  });
+  document.addEventListener("pointermove", onMove);
+  document.addEventListener("pointerup", onUp);
+  document.addEventListener("pointercancel", onUp);
+})();
+
 async function openPrices(id){
-  const m=$("#price-modal"); m.classList.add("open");
+  const modal = $("#price-modal");
+  modal.classList.add("open");
+  if (reducedMotion()){
+    sheetEl().style.transform = "none";
+  } else {
+    setSheetY(offscreenY());
+    requestAnimationFrame(() => animateSheetY(0, 0, 0));   // program-driven open: no bounce, no prior gesture
+  }
   $("#pm-title").textContent="Price history";
   $("#pm-cap").textContent="";
   $("#pm-body").innerHTML=`<div class="chart-empty">Reading the archive… this can take a few seconds.</div>`;
   try{ renderPrices(await api(`/api/price-history?watch_id=${id}`)); }
   catch(e){ $("#pm-body").innerHTML=`<div class="chart-empty">${esc(e.message)}</div>`; }
 }
-function closePrices(){ $("#price-modal").classList.remove("open"); }
+function closePrices(){
+  if (reducedMotion()){ $("#price-modal").classList.remove("open"); return; }
+  animateSheetY(offscreenY(), 0, 0, () => $("#price-modal").classList.remove("open"));
+}
 
-function renderPrices(d){
-  $("#pm-title").textContent=d.label;
-  $("#pm-cap").textContent=d.note||"";
-  const pts=d.points||[];
-  if(!pts.length){
-    $("#pm-body").innerHTML=`<div class="chart-empty">No priced listings found for this model${d.truncated?" — the archive was rate-limited, try again shortly.":"."}</div>`;
-    return;
-  }
+function renderModelChart(d, pts){
   const W=520,H=248,padL=50,padR=14,padT=24,padB=40;
   const plotW=W-padL-padR, plotH=H-padT-padB, n=pts.length;
   let lo=Math.min(...pts.map(p=>p.min)), hi=Math.max(...pts.map(p=>p.max));
@@ -306,11 +420,32 @@ function renderPrices(d){
   });
   const poly=pts.map((p,i)=>`${xFor(i).toFixed(1)},${yFor(p.median).toFixed(1)}`).join(" ");
   const line=n>1?`<polyline points="${poly}" fill="none" stroke="#e3c25a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`:"";
-  const svg=`<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="asking-price chart">${grid}${bands}${line}${dots}${vals}${labels}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="asking-price chart">${grid}${bands}${line}${dots}${vals}${labels}</svg>`;
+}
+function renderPrices(d){
+  $("#pm-title").textContent=d.label;
+  $("#pm-cap").textContent=d.note||"";
+  const models=(d.models&&d.models.length>1)?d.models:null;
+  if(models){
+    const bits=models.map(m=>{
+      const med=m.market_median?`90-day median ${fmtUsd(m.market_median)} (n=${m.sample_n})`:`no 90-day median yet (need more samples)`;
+      const chart=(m.points&&m.points.length)?renderModelChart(m,m.points):`<div class="chart-empty">No priced listings for this reference yet.</div>`;
+      return `<div style="margin:0 0 18px"><div class="chart-meta"><span style="color:var(--gilt-soft);font-weight:700">${esc(m.label)}</span><span>${med}</span><span>${m.listings} priced listing${m.listings===1?"":"s"}</span></div>${chart}</div>`;
+    }).join("");
+    const meta=`<div class="chart-meta"><span>since ${esc(d.since||"")}</span><span>${esc(d.source||"")}</span></div>`;
+    $("#pm-body").innerHTML=bits+`<div class="legend"><span><i style="background:#e3c25a"></i>Median asking</span><span><i style="background:#c9a227;opacity:.45"></i>Low–high range</span></div>`+meta;
+    return;
+  }
+  const pts=d.points||[];
+  if(!pts.length){
+    $("#pm-body").innerHTML=`<div class="chart-empty">${d.note&&!d.models?"No price-check model is tied to this watch, so there is no market median.":"No priced listings found for this model."}${d.truncated?" The archive was rate-limited, try again shortly.":""}</div>`;
+    return;
+  }
+  const svg=renderModelChart(d, pts);
   const legend=`<div class="legend"><span><i style="background:#e3c25a"></i>Median asking</span><span><i style="background:#c9a227;opacity:.45"></i>Low–high range</span></div>`;
-  const flags=(d.stale?`<span style="color:var(--gilt-soft)">saved data · updated ${ago(d.generated)}</span>`:"")
-    +(d.truncated&&!d.stale?`<span style="color:var(--red)">partial — archive rate-limited</span>`:"");
-  const meta=`<div class="chart-meta"><span>${d.listings} priced listing${d.listings===1?"":"s"}</span><span>since ${esc(d.since)}</span>${flags}<span>${esc(d.source)}</span></div>`;
+  const med=d.market_median?`<span>90-day median ${fmtUsd(d.market_median)}${d.sample_n?` (n=${d.sample_n})`:""}</span>`:"";
+  const flags=(d.stale?`<span style="color:var(--gilt-soft)">saved data · updated ${ago(d.generated)}</span>`:"");
+  const meta=`<div class="chart-meta"><span>${d.listings} priced listing${d.listings===1?"":"s"}</span>${med}<span>since ${esc(d.since)}</span>${flags}<span>${esc(d.source)}</span></div>`;
   $("#pm-body").innerHTML=svg+legend+meta;
 }
 document.addEventListener("keydown",e=>{ if(e.key==="Escape") closePrices(); });
