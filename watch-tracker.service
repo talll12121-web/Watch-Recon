@@ -1,0 +1,19 @@
+[Unit]
+Description=WatchExchange Tracker (r/Watchexchange RSS poller + control panel; 127.0.0.1:8000, tailnet via tailscale serve :8443)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/watchexchange-tracker
+Environment=PYTHONUNBUFFERED=1
+# gunicorn.conf.py sets workers=1 (single background poller); -b overrides its 0.0.0.0 bind to localhost only
+ExecStart=/home/ubuntu/watchexchange-tracker/venv/bin/gunicorn -c gunicorn.conf.py -b 127.0.0.1:8000 --access-logfile - app:app
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
