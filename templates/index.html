@@ -42,7 +42,22 @@
   @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(62,192,122,.5)}70%{box-shadow:0 0 0 7px rgba(62,192,122,0)}100%{box-shadow:0 0 0 0 rgba(62,192,122,0)}}
 
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:15px;margin-top:11px}
-  .eyebrow{font-family:"Space Mono",monospace;font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:0 0 11px}
+  .eyebrow{font-family:"Space Mono",monospace;font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;
+    color:var(--faint);margin:0 0 11px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .help{cursor:pointer;color:var(--faint);background:var(--panel-2);border:1px solid var(--line);
+    border-radius:50%;width:18px;height:18px;line-height:16px;font-size:11px;font-weight:700;padding:0;
+    font-family:"Space Mono",monospace;flex:none;transition:transform .1s ease-out,color .15s,border-color .15s}
+  .help:hover{color:var(--gilt-soft);border-color:var(--gilt)}
+  .help:active{transform:scale(.85)}
+  .guide{display:none;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;
+    padding:4px 12px;margin:0 0 12px;font-size:12px}
+  .guide.open{display:block;animation:guide-in .15s ease-out}
+  @keyframes guide-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+  @media (prefers-reduced-motion: reduce){.guide.open{animation:none}}
+  .guide-row{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)}
+  .guide-row:last-child{border-bottom:0}
+  .guide-row .mono{flex:0 0 112px;color:var(--gilt-soft);font-family:"Space Mono",monospace;font-size:11.5px}
+  .guide-row .desc{color:var(--muted);flex:1}
   .chips{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
   .chip{display:inline-flex;align-items:center;gap:8px;background:var(--panel-2);border:1px solid var(--line);
     border-radius:8px;padding:6px 8px 6px 10px;font-size:13px}
@@ -155,13 +170,21 @@
 
   <!-- HUNTING -->
   <section class="panel">
-    <p class="eyebrow">Hunting — alerts on a match</p>
+    <p class="eyebrow">Hunting — alerts on a match <button class="help" type="button" title="syntax guide" onclick="toggleGuide()">?</button></p>
     <div id="watch-chips" class="chips"></div>
     <div class="addrow">
       <input id="watch-input" type="text" placeholder='model, phrase, or ref — e.g. "jump hour" <3k' autocomplete="off">
       <button class="btn" onclick="addWatch()">Add</button>
     </div>
-    <p class="hint">All words must appear in the post. Put quotes around an exact phrase (<span class="mono">"jump hour"</span>). Exclude with a minus (<span class="mono">submariner -date</span> or <span class="mono">-"pvd coated"</span>); set a budget with <span class="mono">&lt;9000</span> or <span class="mono">&lt;9k</span> to only get pinged under that price. Put <span class="mono">=</span> before a word (<span class="mono">=LE</span>) to match only that exact capitalization, as its own word — so it won't fire on "sale" or "cable".</p>
+    <div id="syntax-guide" class="guide">
+      <div class="guide-row"><span class="mono">word word</span><span class="desc">All words must appear somewhere in the post</span></div>
+      <div class="guide-row"><span class="mono">"exact phrase"</span><span class="desc">Match these words together, in that order</span></div>
+      <div class="guide-row"><span class="mono">-word</span><span class="desc">Exclude posts containing this word</span></div>
+      <div class="guide-row"><span class="mono">-"a phrase"</span><span class="desc">Exclude posts containing this exact phrase</span></div>
+      <div class="guide-row"><span class="mono">=WORD</span><span class="desc">Exact capitalization, whole word only — e.g. <span class="mono">=LE</span> won't match "sale" or lowercase "le"</span></div>
+      <div class="guide-row"><span class="mono">&lt;9000 / &lt;9k</span><span class="desc">Only alert if the asking price is under this</span></div>
+    </div>
+    <p class="hint">Tap <span class="mono">?</span> above for the full syntax guide. Quick example: <span class="mono">"jump hour" -quartz &lt;3k</span></p>
   </section>
 
   <!-- FOLLOWING -->
@@ -189,7 +212,7 @@
   <div id="feed"></div>
 
   <footer>
-    Reads Reddit's public RSS — <span class="mono">no credentials</span>.<br>
+    Reddit via a logged-in old.reddit fetch — <span class="mono">RSS is gone</span>.<br>
     Alerts arrive on your phone through the Discord app.
   </footer>
 </div>
@@ -217,6 +240,7 @@ window.__animate = animate;
 <script>
 const $ = s => document.querySelector(s);
 function toast(msg, kind=""){ const t=$("#toast"); t.textContent=msg; t.className="toast "+kind; if(msg) setTimeout(()=>{if(t.textContent===msg){t.textContent="";t.className="toast";}},4000); }
+function toggleGuide(){ $("#syntax-guide").classList.toggle("open"); }
 function ago(ts){ if(!ts) return "never"; const s=Math.floor(Date.now()/1000-ts); if(s<60)return s+"s ago"; if(s<3600)return Math.floor(s/60)+"m ago"; if(s<86400)return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago"; }
 function esc(x){ return (x||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 
