@@ -77,6 +77,12 @@ trading tools, without touching them.
   `<9k` or `<$3,000` sets a per-watch price cap (listings priced over the cap
   are dropped even if the terms match). Example:
   `"jump hour" -quartz <3k` → phrase "jump hour", excludes "quartz", caps at $3,000.
+  A leading `=` on a bare word (e.g. `=LE`) is case-sensitive and whole-word
+  only — matches "...Black Bay LE 2024" but not "SALE" or a lowercase "le"
+  buried in another word; works as an exclude too (`-=LE`). This is handled
+  in `_term_matches`/`watch_hits`, not the parser — `parse_watch_query`
+  (Python) and its JS mirror in `index.html` just pass the raw `=word` token
+  through unchanged into `terms`/`exclude`.
 - **Auth** — session-cookie login (`templates/login.html`, any username +
   `APP_PASSWORD`) rather than HTTP Basic Auth, specifically so an iOS
   home-screen PWA install stays logged in. Session key is `SECRET_KEY` if set,
@@ -103,7 +109,7 @@ trading tools, without touching them.
 | `watch-tracker.service` | the actual systemd unit running in production on the VPS |
 | `requirements.txt` | flask, gunicorn, requests, feedparser, python-dotenv, playwright |
 | `Procfile`, `Dockerfile` | **legacy** — kept working for an optional Railway/Render/container deploy, but production runs via `watch-tracker.service` on a VPS, not these |
-| `test_deals.py`, `test_quotes.py`, `test_tags.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching |
+| `test_deals.py`, `test_quotes.py`, `test_tags.py`, `test_exact_case.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching, the `=WORD` exact-case/whole-word syntax |
 | `.env.example` | env var template |
 | `README.md` | setup + deploy guide |
 

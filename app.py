@@ -224,6 +224,9 @@ def parse_watch_query(raw):
     minus makes a word or a quoted phrase an exclusion (e.g. -quartz or
     -"pvd coated"). A token like <9k or <$3,000 sets max_price. Unquoted
     words stay individual terms, matching the old space-split behavior.
+    A leading "=" on a bare word (e.g. =LE) is passed through as-is — see
+    _term_matches, which is where it takes on its case-sensitive, whole-word
+    meaning (this function just tokenizes; it doesn't interpret "=").
     """
     terms, exclude = [], []
     max_price = None
@@ -284,15 +287,26 @@ def parse_watch_query(raw):
     return {"terms": terms, "exclude": exclude, "max_price": max_price}
 
 
+def _term_matches(term, hay_lower, raw_text):
+    # A leading "=" (e.g. "=LE") means: match this exact case, as a whole word only — so
+    # "=LE" catches "Tudor Black Bay LE 2024" but not "SALE" or a lowercase "le" inside
+    # some other word. Everything else stays case-insensitive substring, as before.
+    if term.startswith("=") and len(term) > 1:
+        return re.search(r"\b" + re.escape(term[1:]) + r"\b", raw_text) is not None
+    return term.lower() in hay_lower
+
+
 def watch_hits(title, body, watches):
     # Full matched watch dicts (so callers can read max_price/terms for deal scoring).
     if REQUIRE_TAGS and not any(t in tags_of(title) for t in REQUIRE_TAGS):
         return []
-    hay = (title + " " + re.sub("<[^>]+>", " ", body)).lower()
+    raw = title + " " + re.sub("<[^>]+>", " ", body)
+    hay = raw.lower()
     hits = []
     for w in watches:
-        terms = [t.lower() for t in w["terms"]]
-        if terms and all(t in hay for t in terms) and not any(x.lower() in hay for x in w["exclude"]):
+        terms = w["terms"]
+        if (terms and all(_term_matches(t, hay, raw) for t in terms)
+                and not any(_term_matches(x, hay, raw) for x in w["exclude"])):
             hits.append(w)
     return hits
 

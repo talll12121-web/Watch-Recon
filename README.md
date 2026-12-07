@@ -105,9 +105,11 @@ so only one background poller runs.
 - **Hunting:** type a model or ref like `submariner 16610` (all words must
   appear). Exclude terms with a minus: `submariner -date`. Wrap words in
   `"quotes"` for an exact phrase (`-"pvd coated"` to exclude a phrase). Add a
-  cap like `<9k` or `<$3,000` to ignore listings priced above it. Only
-  `WTS`/`WTT` posts count toward a watch match (configurable via
-  `WATCH_REQUIRE_TAGS`).
+  cap like `<9k` or `<$3,000` to ignore listings priced above it. Put `=`
+  before a word (`=LE`) to match only that exact capitalization, as its own
+  word — so it catches "Black Bay LE 2024" but not "SALE" or a stray lowercase
+  "le"; works as an exclude too (`-=LE`). Only `WTS`/`WTT` posts count toward
+  a watch match (configurable via `WATCH_REQUIRE_TAGS`).
 - **Following:** add a username to get *every* post they make in the subreddit,
   regardless of tag.
 - **Deals:** for models you've configured as price-check targets, each new
