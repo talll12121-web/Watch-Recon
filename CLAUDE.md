@@ -59,8 +59,8 @@ trading tools, without touching them.
   scores deals against price history, sends the Discord webhook, and records
   each alert.
 - **SQLite** (`tracker.db`) — tables: `watches`, `users`, `seen` (dedup),
-  `alerts` (last ~200, shown in UI), plus a price-comps table for per-model
-  asking-price history.
+  `alerts` (last ~200, shown in UI), `blocks` (global block list), plus a
+  price-comps table for per-model asking-price history.
 - **Price history / deal detection** — sell-tagged (`WTS`/`WTT`) listings save
   their asking price (precise title price preferred, flair range as fallback/
   validation) tagged to any configured price-check model. `backfill_comps()`
@@ -83,6 +83,14 @@ trading tools, without touching them.
   in `_term_matches`/`watch_hits`, not the parser — `parse_watch_query`
   (Python) and its JS mirror in `index.html` just pass the raw `=word` token
   through unchanged into `terms`/`exclude`.
+- **Global block list** — typing only `-word`s with no word to look for (e.g.
+  `-seiko`) in the Hunting box adds them to the `blocks` table (`/api/blocks`)
+  instead of creating a watch; shown as red "Blocked" chips. A post containing
+  any block term matches **no watch** (`watch_hits(..., blocks)`), checked
+  with the same `_term_matches` rules (so `-=LE` works). Blocks do **not**
+  silence followed-user alerts — following someone is an explicit choice.
+  Add errors now show right under each input (`#watch-toast`/`#user-toast`)
+  instead of off-screen below the Following panel, which made Add look broken.
 - **Auth** — session-cookie login (`templates/login.html`, any username +
   `APP_PASSWORD`) rather than HTTP Basic Auth, specifically so an iOS
   home-screen PWA install stays logged in. Session key is `SECRET_KEY` if set,
@@ -119,7 +127,7 @@ trading tools, without touching them.
 | `watch-tracker.service` | the actual systemd unit running in production on the VPS |
 | `requirements.txt` | flask, gunicorn, requests, feedparser, python-dotenv, playwright |
 | `Procfile`, `Dockerfile` | **legacy** — kept working for an optional Railway/Render/container deploy, but production runs via `watch-tracker.service` on a VPS, not these |
-| `test_deals.py`, `test_quotes.py`, `test_tags.py`, `test_exact_case.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching, the `=WORD` exact-case/whole-word syntax |
+| `test_deals.py`, `test_quotes.py`, `test_tags.py`, `test_exact_case.py`, `test_blocks.py` | offline tests (no network) for deal-scoring, quote/phrase parsing, title-tag matching, the `=WORD` exact-case/whole-word syntax, the global block list |
 | `.env.example` | env var template |
 | `README.md` | setup + deploy guide |
 
@@ -173,6 +181,14 @@ reintroduce it; this got wrongly re-added once already when reverting an
 unrelated feature touched the same file.
 
 ## Gotchas / constraints
+- **The VPS folder (`/home/ubuntu/watchexchange-tracker`) is NOT a git
+  checkout** — files were copied there. Deploy by (1) backing up the folder,
+  (2) `curl`-ing the *currently deployed* commit's `app.py`/`templates/index.html`
+  from `raw.githubusercontent.com/.../<sha>/...` and `diff -q`'ing them against
+  the live files (catches hand edits on the VPS), (3) only if identical,
+  `curl` the new commit's files over them and `sudo systemctl restart
+  watch-tracker`. Only `app.py` + `templates/` matter at runtime. The user
+  runs this from Termius on their phone; Claude can't reach the VPS directly.
 - Single gunicorn worker only (`workers=1` in `gunicorn.conf.py`) — multiple
   workers = multiple pollers = duplicate alerts.
 - The Reddit cookie **will expire**. Watch for the Discord "cookie probably

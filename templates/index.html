@@ -63,6 +63,12 @@
     border-radius:8px;padding:6px 8px 6px 10px;font-size:13px}
   .chip .name{color:var(--ink)} .chip .ref{font-family:"Space Mono",monospace;font-size:12px;color:var(--gilt-soft)}
   .chip.user .at{font-family:"Space Mono",monospace;color:var(--indigo-soft);font-size:12px}
+  .blocks{display:flex;align-items:baseline;gap:9px}
+  .blocks[hidden]{display:none}
+  .blocks-label{font-family:"Space Mono",monospace;font-size:10px;letter-spacing:.12em;text-transform:uppercase;
+    color:var(--faint);flex:none}
+  .chip.block{border-color:rgba(224,104,95,.35);background:rgba(224,104,95,.08)}
+  .chip.block .name{font-family:"Space Mono",monospace;font-size:12px;color:var(--red)}
   .chip .x{cursor:pointer;color:var(--faint);font-size:15px;line-height:1;padding:0 2px;border:0;background:none;
     transition:transform .1s ease-out,color .15s}
   .chip .x:hover{color:var(--red)} .chip .x:active{transform:scale(.82)}
@@ -89,6 +95,7 @@
   .toolbar{display:flex;gap:8px;align-items:center;margin-top:11px}
   .toolbar .grow{flex:1}
   .toast{font-size:12px;color:var(--muted);min-height:16px;margin-top:8px}
+  #watch-toast:empty,#user-toast:empty{min-height:0;margin:0}
   .toast.err{color:var(--red)} .toast.ok{color:var(--live)}
 
   .feed-head{display:flex;align-items:baseline;justify-content:space-between;margin:26px 2px 12px}
@@ -172,15 +179,21 @@
   <section class="panel">
     <p class="eyebrow">Hunting — alerts on a match <button class="help" type="button" title="syntax guide" onclick="toggleGuide()">?</button></p>
     <div id="watch-chips" class="chips"></div>
+    <div id="block-wrap" class="blocks" hidden>
+      <span class="blocks-label">Blocked</span>
+      <div id="block-chips" class="chips"></div>
+    </div>
     <div class="addrow">
       <input id="watch-input" type="text" placeholder='model, phrase, or ref — e.g. "jump hour" <3k' autocomplete="off">
       <button class="btn" onclick="addWatch()">Add</button>
     </div>
+    <div id="watch-toast" class="toast"></div>
     <div id="syntax-guide" class="guide">
       <div class="guide-row"><span class="mono">word word</span><span class="desc">All words must appear somewhere in the post</span></div>
       <div class="guide-row"><span class="mono">"exact phrase"</span><span class="desc">Match these words together, in that order</span></div>
-      <div class="guide-row"><span class="mono">-word</span><span class="desc">Exclude posts containing this word</span></div>
-      <div class="guide-row"><span class="mono">-"a phrase"</span><span class="desc">Exclude posts containing this exact phrase</span></div>
+      <div class="guide-row"><span class="mono">word -word</span><span class="desc">Exclude posts containing this word, for this watch only</span></div>
+      <div class="guide-row"><span class="mono">word -"a phrase"</span><span class="desc">Exclude posts containing this exact phrase, for this watch only</span></div>
+      <div class="guide-row"><span class="mono">-word</span><span class="desc">On its own: block it from <b>every</b> Hunting alert (followed users still alert)</span></div>
       <div class="guide-row"><span class="mono">=WORD</span><span class="desc">Exact capitalization, whole word only — e.g. <span class="mono">=LE</span> won't match "sale" or lowercase "le"</span></div>
       <div class="guide-row"><span class="mono">&lt;9000 / &lt;9k</span><span class="desc">Only alert if the asking price is under this</span></div>
     </div>
@@ -195,6 +208,7 @@
       <input id="user-input" type="text" placeholder="reddit username — e.g. some_seller" autocomplete="off">
       <button class="btn" onclick="addUser()">Add</button>
     </div>
+    <div id="user-toast" class="toast"></div>
   </section>
 
   <div class="toolbar">
@@ -239,7 +253,7 @@ window.__animate = animate;
 </script>
 <script>
 const $ = s => document.querySelector(s);
-function toast(msg, kind=""){ const t=$("#toast"); t.textContent=msg; t.className="toast "+kind; if(msg) setTimeout(()=>{if(t.textContent===msg){t.textContent="";t.className="toast";}},4000); }
+function toast(msg, kind="", sel="#toast"){ const t=$(sel); t.textContent=msg; t.className="toast "+kind; if(msg) setTimeout(()=>{if(t.textContent===msg){t.textContent="";t.className="toast";}},4000); }
 function toggleGuide(){ $("#syntax-guide").classList.toggle("open"); }
 function ago(ts){ if(!ts) return "never"; const s=Math.floor(Date.now()/1000-ts); if(s<60)return s+"s ago"; if(s<3600)return Math.floor(s/60)+"m ago"; if(s<86400)return Math.floor(s/3600)+"h ago"; return Math.floor(s/86400)+"d ago"; }
 function esc(x){ return (x||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
@@ -298,6 +312,12 @@ async function loadState(){
     $("#user-chips").innerHTML = s.users.length ? s.users.map(u=>
       `<span class="chip user"><span class="at">u/${esc(u)}</span><button class="x" title="remove" onclick="delUser('${esc(u)}')">×</button></span>`
     ).join("") : `<p class="empty">Not following anyone yet. Add a username to get every post they make.</p>`;
+    // global blocks
+    const blocks = s.blocks || [];
+    $("#block-wrap").hidden = !blocks.length;
+    $("#block-chips").innerHTML = blocks.map(b=>
+      `<span class="chip block" title="no Hunting alert fires on a post containing this"><span class="name">−${esc(/\s/.test(b.term)?`"${b.term}"`:b.term)}</span><button class="x" title="unblock" onclick="delBlock(${b.id})">×</button></span>`
+    ).join("");
   }catch(e){ $("#status").textContent="connection error"; }
 }
 
@@ -319,19 +339,33 @@ async function loadAlerts(){
   }catch(e){}
 }
 
+const JSON_POST = body => ({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
 async function addWatch(){
   const inp=$("#watch-input"), raw=inp.value.trim(); if(!raw) return;
   const {terms,exclude,max_price}=parseWatch(raw);
-  try{ await api("/api/watches",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({terms,exclude,max_price})}); inp.value=""; toast("Watch added — live from the next check.","ok"); loadState(); }
-  catch(e){ toast(e.message,"err"); }
+  try{
+    if(!terms.length && exclude.length){
+      // Only "-word"s, no word to look for: that's a global block, not a watch.
+      for(const term of exclude) await api("/api/blocks", JSON_POST({term}));
+      inp.value=""; toast(`Blocked from every Hunting alert: ${exclude.join(", ")}`,"ok","#watch-toast");
+    } else if(!terms.length){
+      throw new Error("Type at least one word to look for, e.g. submariner 16610.");
+    } else {
+      await api("/api/watches", JSON_POST({terms,exclude,max_price}));
+      inp.value=""; toast("Watch added — live from the next check.","ok","#watch-toast");
+    }
+    loadState();
+  }
+  catch(e){ toast(e.message,"err","#watch-toast"); loadState(); }
 }
-async function delWatch(id){ try{ await api(`/api/watches/${id}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err"); } }
+async function delWatch(id){ try{ await api(`/api/watches/${id}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err","#watch-toast"); } }
+async function delBlock(id){ try{ await api(`/api/blocks/${id}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err","#watch-toast"); } }
 async function addUser(){
   const inp=$("#user-input"), name=inp.value.trim(); if(!name) return;
-  try{ await api("/api/users",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:name})}); inp.value=""; toast("Now following u/"+name.replace(/^\/?u\//,""),"ok"); loadState(); }
-  catch(e){ toast(e.message,"err"); }
+  try{ await api("/api/users", JSON_POST({username:name})); inp.value=""; toast("Now following u/"+name.replace(/^\/?u\//,""),"ok","#user-toast"); loadState(); }
+  catch(e){ toast(e.message,"err","#user-toast"); }
 }
-async function delUser(name){ try{ await api(`/api/users/by-name/${encodeURIComponent(name)}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err"); } }
+async function delUser(name){ try{ await api(`/api/users/by-name/${encodeURIComponent(name)}`,{method:"DELETE"}); loadState(); }catch(e){ toast(e.message,"err","#user-toast"); } }
 async function sendTest(){ try{ await api("/api/test",{method:"POST"}); toast("Test sent — check Discord.","ok"); }catch(e){ toast(e.message,"err"); } }
 
 // ---- price history ----

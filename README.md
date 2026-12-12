@@ -110,6 +110,9 @@ so only one background poller runs.
   word — so it catches "Black Bay LE 2024" but not "SALE" or a stray lowercase
   "le"; works as an exclude too (`-=LE`). Only `WTS`/`WTT` posts count toward
   a watch match (configurable via `WATCH_REQUIRE_TAGS`).
+- **Blocking:** type just `-seiko` (no other word) to block it from *every*
+  Hunting alert — it shows as a red "Blocked" chip; tap × to unblock. Followed
+  users still alert on everything they post.
 - **Following:** add a username to get *every* post they make in the subreddit,
   regardless of tag.
 - **Deals:** for models you've configured as price-check targets, each new

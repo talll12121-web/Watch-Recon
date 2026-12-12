@@ -116,6 +116,9 @@ def init_db():
             post_id TEXT, title TEXT, link TEXT, author TEXT,
             price TEXT, reason TEXT, kind TEXT, ts REAL);
         CREATE TABLE IF NOT EXISTS price_cache (k TEXT PRIMARY KEY, ts REAL, json TEXT);
+        CREATE TABLE IF NOT EXISTS blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            term TEXT UNIQUE, created REAL);
         """)
         c.executescript("""
         CREATE TABLE IF NOT EXISTS price_comps (
@@ -158,6 +161,12 @@ def load_watches():
 def load_users():
     with db() as c:
         return [r["username"] for r in c.execute("SELECT username FROM users ORDER BY created").fetchall()]
+
+
+def load_blocks():
+    with db() as c:
+        return [{"id": r["id"], "term": r["term"]}
+                for r in c.execute("SELECT id, term FROM blocks ORDER BY created").fetchall()]
 
 
 # ----------------------------------------------------------------------------- RSS + matching
@@ -296,12 +305,15 @@ def _term_matches(term, hay_lower, raw_text):
     return term.lower() in hay_lower
 
 
-def watch_hits(title, body, watches):
+def watch_hits(title, body, watches, blocks=()):
     # Full matched watch dicts (so callers can read max_price/terms for deal scoring).
+    # `blocks` is the global block list: a post containing any of them matches no watch.
     if REQUIRE_TAGS and not any(t in tags_of(title) for t in REQUIRE_TAGS):
         return []
     raw = title + " " + re.sub("<[^>]+>", " ", body)
     hay = raw.lower()
+    if any(_term_matches(b, hay, raw) for b in blocks):
+        return []
     hits = []
     for w in watches:
         terms = w["terms"]
@@ -1041,6 +1053,7 @@ def seen(c, pid): return c.execute("SELECT 1 FROM seen WHERE id=?", (pid,)).fetc
 
 def scan_once(suppress=False):
     watches, users = load_watches(), load_users()
+    blocks = [b["term"] for b in load_blocks()]
     user_set = {u.lower() for u in users}
     max_age = MAX_AGE_MIN * 60
     now = time.time()
@@ -1057,7 +1070,7 @@ def scan_once(suppress=False):
             continue
         title, body = getattr(entry, "title", "") or "", body_of(entry)
         followed = author_of(entry).lower() in user_set
-        hits = watch_hits(title, body, watches)
+        hits = watch_hits(title, body, watches, blocks)
 
         # Effective asking price for this listing (precise title price, or flair midpoint).
         flair = flair_of(entry)
@@ -1259,6 +1272,7 @@ def api_state():
         "require_tags": REQUIRE_TAGS,
         "watches": load_watches(),
         "users": load_users(),
+        "blocks": load_blocks(),
         "last_poll": _state["last_poll"],
         "last_error": _state["last_error"],
         "webhook_set": bool(DISCORD_WEBHOOK_URL),
@@ -1298,6 +1312,27 @@ def add_watch():
 @protected
 def del_watch(wid):
     with db() as c: c.execute("DELETE FROM watches WHERE id=?", (wid,))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/blocks", methods=["POST"])
+@protected
+def add_block():
+    term = ((request.get_json(force=True) or {}).get("term") or "").strip().lstrip("-").strip()
+    if not term:
+        return jsonify({"error": "Enter a word to block, e.g. -seiko."}), 400
+    try:
+        with db() as c:
+            c.execute("INSERT INTO blocks (term,created) VALUES (?,?)", (term, time.time()))
+    except sqlite3.IntegrityError:
+        return jsonify({"error": f"\"{term}\" is already blocked."}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/blocks/<int:bid>", methods=["DELETE"])
+@protected
+def del_block(bid):
+    with db() as c: c.execute("DELETE FROM blocks WHERE id=?", (bid,))
     return jsonify({"ok": True})
 
 
