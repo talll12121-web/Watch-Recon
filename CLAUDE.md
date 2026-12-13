@@ -108,8 +108,9 @@ trading tools, without touching them.
     the watch text (`CATS` regexes: Models / Styles / Rare & limited / Sales &
     giveaways / Other); blocks are red chips. Tapping a watch's name opens its
     price-history sheet; × removes with an Undo banner (Undo re-POSTs it).
-  - The `?` button sits next to the word "Hunting" and the syntax guide opens
-    right under the title.
+  - The `?` button sits at the left of the Hunting text box, and the syntax
+    guide opens right below the box (the user asked for it there, not in the
+    panel header, so it reads under where they type).
   - Alert cards: the whole card opens the Reddit post; the stripe/label colour
     is Deal (gold) / Followed seller (indigo) / the matched watch's category
     (parsed from the `🎯 label` part of `alerts.reason`). Titles containing a

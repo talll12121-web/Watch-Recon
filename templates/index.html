@@ -97,7 +97,8 @@ a{color:inherit;text-decoration:none}
 .msg.ok{color:var(--label2)}.msg.err{color:var(--red)}
 
 /* syntax guide, grows out of the ? button */
-.guide{display:none;margin:-2px 0 14px;border-radius:18px;padding:4px 14px;font-size:14px}
+.round.help{width:44px;height:44px;flex:none;font-size:17px}
+.guide{display:none;margin:12px 0 0;border-radius:18px;padding:4px 14px;font-size:14px}
 .guide.open{display:block}
 .guide div{display:flex;gap:12px;padding:9px 0}
 .guide div+div{box-shadow:inset 0 .5px 0 var(--label3)}
@@ -183,7 +184,11 @@ a{color:inherit;text-decoration:none}
   <div class="status checking" id="status"><i></i><span id="stxt" class="shimmer">Checking r/Watchexchange…</span></div>
 
   <section class="panel glass sec-hunt">
-    <div class="ph"><span class="ico"><svg viewBox="0 0 17 17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5.6"/><circle cx="8.5" cy="8.5" r="1.6" fill="currentColor" stroke="none"/><path d="M8.5 1v2.4M8.5 13.6V16M1 8.5h2.4M13.6 8.5H16"/></svg></span><h2 class="fit">Hunting</h2><button class="round glass" id="help" type="button" aria-expanded="false" aria-label="How to type a watch">?</button></div>
+    <div class="ph"><span class="ico"><svg viewBox="0 0 17 17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5.6"/><circle cx="8.5" cy="8.5" r="1.6" fill="currentColor" stroke="none"/><path d="M8.5 1v2.4M8.5 13.6V16M1 8.5h2.4M13.6 8.5H16"/></svg></span><h2>Hunting</h2></div>
+    <div id="watches"></div>
+    <div id="blocks"></div>
+    <form class="add" id="watch-form"><button class="round glass help" id="help" type="button" aria-expanded="false" aria-controls="guide" aria-label="How to type a watch">?</button><input class="glass" id="watch-input" placeholder="Model or ref, e.g. submariner 16610" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"><button class="go"><span class="lbl">Add</span><span class="ok" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 9.5l3.6 3.5 7.4-8"/></svg></span></button></form>
+    <div class="msg" id="watch-msg"></div>
     <div class="guide glass" id="guide">
       <div><b>word word</b><span>Every word must be in the post</span></div>
       <div><b>"two words"</b><span>That exact phrase, in order</span></div>
@@ -193,10 +198,6 @@ a{color:inherit;text-decoration:none}
       <div><b>&lt;9k</b><span>Only alert under this price</span></div>
       <div><b>tap a watch</b><span>Shows its price history</span></div>
     </div>
-    <div id="watches"></div>
-    <div id="blocks"></div>
-    <form class="add" id="watch-form"><input class="glass" id="watch-input" placeholder="Model or ref, e.g. submariner 16610" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"><button class="go"><span class="lbl">Add</span><span class="ok" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 9.5l3.6 3.5 7.4-8"/></svg></span></button></form>
-    <div class="msg" id="watch-msg"></div>
   </section>
 
   <section class="panel glass sec-follow">
@@ -289,7 +290,7 @@ function msg(id,text,kind){const m=$(id);clearTimeout(tm[id]);m.textContent=text
 function shake(inp){inp.classList.remove('shake');void inp.offsetWidth;inp.classList.add('shake','bad');clearTimeout(inp._bad);inp._bad=setTimeout(()=>inp.classList.remove('bad'),1800)}
 function done(btn){btn.classList.add('done');clearTimeout(btn._t);btn._t=setTimeout(()=>btn.classList.remove('done'),1100)}
 function dissolve(inp){const t=inp.value;inp.value='';inp.classList.remove('bad');if(!t||reduced())return;const g=document.createElement('span');g.className='ghost';g.textContent=t;
-  g.style.maxWidth=(inp.clientWidth-32)+'px';inp.parentNode.appendChild(g);requestAnimationFrame(()=>requestAnimationFrame(()=>g.classList.add('gone')));setTimeout(()=>g.remove(),450)}
+  g.style.maxWidth=(inp.clientWidth-32)+'px';g.style.left=(inp.offsetLeft+16)+'px';inp.parentNode.appendChild(g);requestAnimationFrame(()=>requestAnimationFrame(()=>g.classList.add('gone')));setTimeout(()=>g.remove(),450)}
 function bump(el,text){if(el.textContent===text)return;const first=!el.textContent;el.textContent=text;if(first||reduced())return;
   spring({from:0,to:1,response:.38,damping:.7,onUpdate:v=>{el.style.transform=`translateY(${(1-v)*-7}px) scale(${.8+.2*v})`;el.style.filter=`blur(${Math.max(0,(1-v)*4)}px)`;el.style.opacity=Math.min(1,v*1.5)},onDone:()=>{el.style.transform=el.style.filter=el.style.opacity=''}})}
 function popIn(el){if(!el||reduced())return;spring({from:0,to:1,response:.42,damping:.72,onUpdate:v=>{el.style.transform=`scale(${.7+.3*v})`;el.style.opacity=Math.min(1,v*1.4)},onDone:()=>{el.style.transform='';el.style.opacity=''}})}
